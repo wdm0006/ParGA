@@ -453,7 +453,9 @@ class ParallelGA:
         initial_population: object | None = None,
         restart_on_stagnation: int | None = None,
         random_immigrants: int | None = None,
+        capture_population: bool = False,
     ):
+        self.capture_population = bool(capture_population)
         warnings.warn(
             "ParallelGA is deprecated. Use GA() instead — on free-threaded "
             "Python (3.13t+) it automatically uses Rust/rayon parallelism, "
@@ -810,6 +812,9 @@ class ParallelGA:
             best_fitness=best_fitness,
             generations=generations_evolved,
             fitness_history=fitness_history,
+            final_population=(
+                np.array(population, dtype=np.float64) if self.capture_population else None
+            ),
         )
 
 
@@ -822,11 +827,19 @@ class ParallelGAResult:
         best_fitness: float,
         generations: int,
         fitness_history: list[float],
+        final_population: np.ndarray | None = None,
     ):
         self._best_genes = best_genes
         self.best_fitness = best_fitness
         self.generations = generations
         self.fitness_history = fitness_history
+        self._final_population = final_population
+
+    def final_population(self) -> np.ndarray | None:
+        """Return a copy of the captured final population, or ``None``."""
+        if self._final_population is None:
+            return None
+        return self._final_population.copy()
 
     def best_genes(self) -> np.ndarray:
         """Return the best genome found."""
@@ -893,7 +906,9 @@ class ParallelIslandModel:
         mutation_method: object | None = None,
         migration_topology: object | None = None,
         initial_population: object | None = None,
+        capture_population: bool = False,
     ):
+        self.capture_population = bool(capture_population)
         warnings.warn(
             "ParallelIslandModel is deprecated. Use GA(islands=N) instead — "
             "on free-threaded Python (3.13t+) it automatically uses Rust/rayon "
@@ -1224,4 +1239,9 @@ class ParallelIslandModel:
             best_fitness=best_fitness,
             generations=generations_evolved,
             fitness_history=fitness_history,
+            final_population=(
+                np.array([genome for island in islands for genome in island], dtype=np.float64)
+                if self.capture_population
+                else None
+            ),
         )

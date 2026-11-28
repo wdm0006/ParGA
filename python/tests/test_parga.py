@@ -2288,3 +2288,224 @@ class TestParallelIslandTopology:
             ).run()
         assert result.strategy == "parallel_island"
         assert [w for w in record if issubclass(w.category, UserWarning)] == []
+
+
+def _capture_ga(parallel, islands, *, identity=False, rows=None, **overrides):
+    """GA over the effective population; identity=True makes evolution a no-op."""
+    effective = 9 if islands == 1 else 8
+    per_island = effective // islands
+    if rows is None:
+        rows = np.arange(effective * 3, dtype=float).reshape(effective, 3) / 10.0 - 1.0
+    if identity:
+        overrides.setdefault("elitism", per_island)
+        overrides.setdefault("mutation_rate", 0.0)
+        overrides.setdefault("crossover_rate", 0.0)
+        if islands > 1:
+            overrides.setdefault("migration_interval", 99)
+    return _warm_start_ga(
+        parallel,
+        islands,
+        fitness=overrides.pop("fitness", neg_sphere_objective),
+        population_size=9 if islands == 1 else 8,
+        initial_population=rows,
+        capture_population=overrides.pop("capture_population", True),
+        **overrides,
+    )
+
+
+def _sorted_rows(array):
+    return array[np.lexsort(array.T[::-1])]
+
+
+class TestCapturePopulation:
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_disabled_returns_none_and_enabled_has_effective_shape(
+        self, parallel, islands, strategy
+    ):
+        off = _capture_ga(parallel, islands, capture_population=False).run()
+        on = _capture_ga(parallel, islands).run()
+        assert on.strategy == strategy
+        assert off.final_population() is None
+        population = on.final_population()
+        assert population.dtype == np.float64
+        assert population.shape == (9 if islands == 1 else 8, 3)
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_identity_evolution_returns_exact_initial_rows(
+        self, parallel, islands, strategy
+    ):
+        ga = _capture_ga(parallel, islands, identity=True)
+        population = ga.run().final_population()
+        np.testing.assert_array_equal(
+            _sorted_rows(population), _sorted_rows(ga.initial_population)
+        )
+        assert len({tuple(row) for row in population}) == len(population)
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_evolution_captures_final_not_initial_population(
+        self, parallel, islands, strategy
+    ):
+        ga = _capture_ga(
+            parallel, islands, generations=6, mutation_rate=0.5, crossover_rate=0.9
+        )
+        result = ga.run()
+        population = result.final_population()
+        initial = ga.initial_population
+        assert not np.array_equal(_sorted_rows(population), _sorted_rows(initial))
+        assert len({tuple(row) for row in population}) > 1
+        scores = -np.sum(population**2, axis=1)
+        assert scores.max() == pytest.approx(result.best_fitness)
+
+    def test_rust_island_flattens_in_island_order(self):
+        ga = _capture_ga(False, 2, identity=True)
+        population = ga.run().final_population()
+        initial = ga.initial_population
+        for island in range(2):
+            dealt = initial[island::2]
+            block = population[island * 4 : (island + 1) * 4]
+            expected = dealt[np.argsort(np.sum(dealt**2, axis=1), kind="stable")]
+            np.testing.assert_array_equal(block, expected)
+
+    @pytest.mark.skipif(is_free_threaded(), reason="forces Rust")
+    def test_parallel_island_flattens_in_island_order(self):
+        ga = _capture_ga(True, 2, identity=True)
+        population = ga.run().final_population()
+        for island in range(2):
+            np.testing.assert_array_equal(
+                population[island * 4 : (island + 1) * 4], ga.initial_population[island::2]
+            )
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_callback_stop_captures_population_at_stop_point(
+        self, parallel, islands, strategy
+    ):
+        def stop_at_two(generation, _fitness, _genes):
+            return generation == 2
+
+        result = _capture_ga(
+            parallel, islands, generations=6, mutation_rate=0.5, callback=stop_at_two
+        ).run()
+        assert result.generations == 2
+        scores = -np.sum(result.final_population() ** 2, axis=1)
+        assert scores.max() == pytest.approx(result.best_fitness)
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_early_stopping_captures_population(self, parallel, islands, strategy):
+        result = _capture_ga(
+            parallel,
+            islands,
+            identity=True,
+            generations=6,
+            early_stopping=1,
+        ).run()
+        assert result.generations < 6
+        assert result.final_population().shape[0] == (9 if islands == 1 else 8)
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_zero_generations_returns_evaluated_initial_population(
+        self, parallel, islands, strategy
+    ):
+        ga = _capture_ga(parallel, islands, generations=0)
+        result = ga.run()
+        assert result.generations == 0
+        np.testing.assert_array_equal(
+            _sorted_rows(result.final_population()), _sorted_rows(ga.initial_population)
+        )
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_returned_arrays_are_detached(self, parallel, islands, strategy):
+        ga = _capture_ga(parallel, islands, identity=True)
+        first = ga.run()
+        other = _capture_ga(parallel, islands, identity=True).run()
+        expected = first.final_population()
+        edited = first.final_population()
+        edited[:] = 123.0
+        np.testing.assert_array_equal(first.final_population(), expected)
+        np.testing.assert_array_equal(other.final_population(), expected)
+        assert not np.shares_memory(first.final_population(), first.final_population())
+        np.testing.assert_array_equal(
+            _sorted_rows(expected), _sorted_rows(ga.initial_population)
+        )
+
+    @pytest.mark.parametrize("islands", [1, 2])
+    def test_snapshot_retrieval_performs_no_evaluations(self, islands):
+        calls = []
+
+        def counting(genes):
+            calls.append(1)
+            return float(-np.sum(genes**2))
+
+        result = _capture_ga(False, islands, fitness=counting).run()
+        before = len(calls)
+        for _ in range(3):
+            result.final_population()
+        assert len(calls) == before
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_snapshot_feeds_second_warm_started_run(self, parallel, islands, strategy):
+        first = _capture_ga(parallel, islands, identity=True).run()
+        snapshot = first.final_population()
+        second = _capture_ga(
+            parallel, islands, identity=True, rows=snapshot, seed=99
+        )
+        result = second.run()
+        np.testing.assert_array_equal(
+            _sorted_rows(result.final_population()), _sorted_rows(snapshot)
+        )
+
+    @pytest.mark.parametrize(("parallel", "islands", "strategy"), _WARM_START_STRATEGIES)
+    def test_capture_does_not_change_seeded_search(self, parallel, islands, strategy):
+        counts = {"off": 0, "on": 0}
+
+        def make_callback(key):
+            def callback(_generation, _fitness, _genes):
+                counts[key] += 1
+
+            return callback
+
+        results = {}
+        for key, flag in (("off", False), ("on", True)):
+            results[key] = _capture_ga(
+                parallel,
+                islands,
+                generations=5,
+                mutation_rate=0.3,
+                capture_population=flag,
+                callback=make_callback(key),
+            ).run()
+        off, on = results["off"], results["on"]
+        assert on.best_fitness == off.best_fitness
+        assert on.fitness_history == off.fitness_history
+        np.testing.assert_array_equal(on.best_genes(), off.best_genes())
+        assert counts["on"] == counts["off"] == 5
+
+    @pytest.mark.parametrize("islands", [1, 2])
+    def test_capture_does_not_change_rust_evaluation_count(self, islands):
+        counts = []
+        for flag in (False, True):
+            calls = []
+
+            def counting(genes, calls=calls):
+                calls.append(1)
+                return float(-np.sum(genes**2))
+
+            _capture_ga(
+                False, islands, fitness=counting, generations=4, capture_population=flag
+            ).run()
+            counts.append(len(calls))
+        assert counts[0] == counts[1]
+
+    def test_native_engines_default_to_no_snapshot(self):
+        engine = GeneticAlgorithm(neg_sphere_objective, 3, population_size=6, generations=1)
+        assert engine.run().final_population() is None
+        island = IslandModel(
+            neg_sphere_objective,
+            3,
+            num_islands=2,
+            island_population=3,
+            generations=1,
+            migration_interval=1,
+            migration_count=1,
+            elitism=1,
+        )
+        assert island.run().final_population() is None

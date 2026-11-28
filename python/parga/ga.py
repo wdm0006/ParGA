@@ -80,8 +80,14 @@ class GAResult:
         generations: int,
         fitness_history: list[float],
         strategy: str,
+        final_population: np.ndarray | None = None,
     ):
         self._best_genes = best_genes
+        self._final_population = (
+            None
+            if final_population is None
+            else np.array(final_population, dtype=np.float64, copy=True)
+        )
         self.best_fitness = best_fitness
         self.generations = generations
         self.fitness_history = fitness_history
@@ -92,6 +98,22 @@ class GAResult:
         if isinstance(self._best_genes, np.ndarray):
             return self._best_genes.copy()
         return np.array(self._best_genes)
+
+    def final_population(self) -> np.ndarray | None:
+        """Return the final population captured with ``capture_population=True``.
+
+        Returns:
+            A new float64 array of shape ``(effective_population_size,
+            genome_length)``, one candidate per row, or ``None`` when capture
+            was not enabled. With islands the rows are flattened in island
+            order, so the row count is ``islands * (population_size //
+            islands)``. Every call returns an independent copy, so editing it
+            never affects the result or later calls. Capturing holds one
+            extra population-sized float64 copy in memory per result.
+        """
+        if self._final_population is None:
+            return None
+        return self._final_population.copy()
 
     def __repr__(self) -> str:
         """Return string representation of result."""
@@ -166,6 +188,21 @@ class GA:
                 population (generation 0). Process-pool strategies call it in
                 the parent process, so it may touch parent state; the fitness
                 function still runs in workers.
+        capture_population: If ``True``, keep a copy of every final candidate
+                so ``GAResult.final_population()`` can return it (default
+                ``False``, which stores nothing extra). Applies to the four
+                real-valued strategies. The snapshot is the population after
+                the last completed generation, including migration, restarts
+                and immigrants, or the evaluated initial population if no
+                generation evolved; a callback or early stop captures it at
+                the stop point. Memory cost is one extra
+                ``population_size x genome_length`` float64 matrix per result,
+                and each ``final_population()`` call returns a further copy.
+                Islands are flattened in island-index order.
+                Feeding the snapshot to ``initial_population`` of a new ``GA``
+                starts a *fresh* warm-started search: RNG, stopping and
+                history state reset and fitness is re-evaluated. It is not an
+                exact checkpoint/resume.
 
     Note:
         Not every option reaches every strategy, so `run()` emits a
@@ -185,6 +222,16 @@ class GA:
 
         Pass `islands=1, parallel=False` to force the `rust` strategy, which
         applies every option.
+
+    Warm-starting a second search from the first run's population::
+
+        first = GA(fitness_fn, genome_length=10, capture_population=True, seed=1).run()
+        second = GA(
+            fitness_fn,
+            genome_length=10,
+            initial_population=first.final_population(),
+            seed=2,
+        ).run()
 
     Example:
         >>> # Simple usage - auto-selects best strategy
@@ -230,7 +277,9 @@ class GA:
         random_immigrants: int | None = None,
         callback: Callable[[int, float, np.ndarray], bool | None] | None = None,
         initial_population: np.ndarray | None = None,
+        capture_population: bool = False,
     ):
+        self.capture_population = bool(capture_population)
         self.fitness_fn = fitness_fn
         self.genome_length = genome_length
         self.population_size = population_size
@@ -461,6 +510,7 @@ class GA:
             mutation_rate_end=self.mutation_rate_end,
             random_immigrants=self.random_immigrants,
             initial_population=self._initial_rows(),
+            capture_population=self.capture_population,
         )
         if self.crossover_method is not None:
             ga.set_crossover(self.crossover_method)
@@ -475,6 +525,7 @@ class GA:
             generations=result.generations,
             fitness_history=list(result.fitness_history()),
             strategy="rust",
+            final_population=result.final_population(),
         )
 
     def _run_parallel(self) -> GAResult:
@@ -500,6 +551,7 @@ class GA:
             initial_population=self.initial_population,
             restart_on_stagnation=self.restart_on_stagnation,
             random_immigrants=self.random_immigrants,
+            capture_population=self.capture_population,
         )
         result = ga.run(self.callback)
         return GAResult(
@@ -508,6 +560,7 @@ class GA:
             generations=result.generations,
             fitness_history=result.fitness_history,
             strategy="parallel",
+            final_population=result.final_population(),
         )
 
     def _run_rust_island(self) -> GAResult:
@@ -532,6 +585,7 @@ class GA:
             mutation_rate_end=self.mutation_rate_end,
             **({} if self.migration_topology is None else {"topology": self.migration_topology}),
             initial_population=self._initial_rows(),
+            capture_population=self.capture_population,
         )
         if self.crossover_method is not None:
             ga.set_crossover(self.crossover_method)
@@ -546,6 +600,7 @@ class GA:
             generations=result.generations,
             fitness_history=list(result.fitness_history()),
             strategy="rust_island",
+            final_population=result.final_population(),
         )
 
     def _run_parallel_island(self) -> GAResult:
@@ -574,6 +629,7 @@ class GA:
             mutation_method=self.mutation_method,
             migration_topology=self.migration_topology,
             initial_population=self.initial_population,
+            capture_population=self.capture_population,
         )
         result = ga.run(self.callback)
         return GAResult(
@@ -582,6 +638,7 @@ class GA:
             generations=result.generations,
             fitness_history=result.fitness_history,
             strategy="parallel_island",
+            final_population=result.final_population(),
         )
 
 

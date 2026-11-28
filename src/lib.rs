@@ -651,6 +651,11 @@ where
         self.population.best()
     }
 
+    /// Returns the current population.
+    pub fn population(&self) -> &Population<G> {
+        &self.population
+    }
+
     /// Returns the current generation number.
     pub fn generation(&self) -> usize {
         self.generation
