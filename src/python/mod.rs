@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -21,7 +21,7 @@ use crate::operators::{
     mutation::{BinaryMutation, MutationOperator, PermutationMutation, RealMutation},
     selection::SelectionOperator,
 };
-use crate::population::Individual;
+use crate::population::{Individual, Population};
 use crate::{GaConfig, GaResult, GeneticAlgorithm};
 
 /// Configure the rayon global thread pool size.
@@ -547,10 +547,24 @@ pub struct PyGaResult {
     converged: bool,
     best_genes: Vec<f64>,
     fitness_history: Vec<f64>,
+    final_population: Option<Vec<f64>>,
+    genome_length: usize,
 }
 
 #[pymethods]
 impl PyGaResult {
+    /// Returns a fresh `(population, genome_length)` copy of the final
+    /// population, or `None` when `capture_population` was not enabled.
+    fn final_population<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        self.final_population
+            .as_deref()
+            .map(|snapshot| snapshot_to_array(py, snapshot, self.genome_length))
+            .transpose()
+    }
+
     /// Returns the best genes as a numpy array.
     fn best_genes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         self.best_genes.clone().into_pyarray(py)
@@ -577,6 +591,8 @@ impl From<GaResult<RealGenome>> for PyGaResult {
             converged: result.converged,
             best_genes: result.best_individual.genome.genes().to_vec(),
             fitness_history: result.fitness_history,
+            final_population: None,
+            genome_length: 0,
         }
     }
 }
@@ -593,10 +609,25 @@ pub struct PyIslandResult {
     best_genes: Vec<f64>,
     island_best_fitness: Vec<f64>,
     fitness_history: Vec<f64>,
+    final_population: Option<Vec<f64>>,
+    genome_length: usize,
 }
 
 #[pymethods]
 impl PyIslandResult {
+    /// Returns a fresh `(total_population, genome_length)` copy of the final
+    /// population with islands flattened in index order, or `None` when
+    /// `capture_population` was not enabled.
+    fn final_population<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        self.final_population
+            .as_deref()
+            .map(|snapshot| snapshot_to_array(py, snapshot, self.genome_length))
+            .transpose()
+    }
+
     /// Returns the best genes as a numpy array.
     fn best_genes<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         self.best_genes.clone().into_pyarray(py)
@@ -618,6 +649,26 @@ impl PyIslandResult {
             self.best_fitness, self.generations, self.converged
         )
     }
+}
+
+/// Flattens real-valued populations row by row (island order preserved).
+fn flatten_populations<'a>(
+    populations: impl Iterator<Item = &'a Population<RealGenome>>,
+) -> Vec<f64> {
+    populations
+        .flat_map(|population| population.iter())
+        .flat_map(|individual| individual.genome.genes().iter().copied())
+        .collect()
+}
+
+/// Builds a fresh `(rows, cols)` float64 array from a flat snapshot.
+fn snapshot_to_array<'py>(
+    py: Python<'py>,
+    snapshot: &[f64],
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let rows = if cols == 0 { 0 } else { snapshot.len() / cols };
+    snapshot.to_vec().into_pyarray(py).reshape([rows, cols])
 }
 
 /// Invokes a Python per-generation callback from inside a GIL-released run.
@@ -661,6 +712,7 @@ pub struct PyGeneticAlgorithm {
     crossover: Option<RealCrossover>,
     mutation: Option<RealMutation>,
     initial_population: Option<Vec<Vec<f64>>>,
+    capture_population: bool,
 }
 
 #[pymethods]
@@ -682,6 +734,8 @@ impl PyGeneticAlgorithm {
     ///     initial_population: Optional 2-D list of known candidates (at most
     ///         ``population_size`` rows) replacing the first random
     ///         individuals; clamped to the bounds.
+    ///     capture_population: When true, the result's ``final_population()``
+    ///         returns a copy of every final candidate (one row each).
     #[new]
     #[pyo3(signature = (
         fitness_fn,
@@ -700,7 +754,8 @@ impl PyGeneticAlgorithm {
         local_search_iters = None,
         mutation_rate_end = None,
         random_immigrants = None,
-        initial_population = None
+        initial_population = None,
+        capture_population = false
     ))]
     fn new(
         fitness_fn: PyObject,
@@ -720,6 +775,7 @@ impl PyGeneticAlgorithm {
         mutation_rate_end: Option<f64>,
         random_immigrants: Option<usize>,
         initial_population: Option<Vec<Vec<f64>>>,
+        capture_population: bool,
     ) -> PyResult<Self> {
         let mut builder = GaConfig::builder();
         builder
@@ -773,6 +829,7 @@ impl PyGeneticAlgorithm {
             crossover: None,
             mutation: None,
             initial_population,
+            capture_population,
         })
     }
 
@@ -826,13 +883,18 @@ impl PyGeneticAlgorithm {
                 ga = ga.with_mutation(MutationOperator::Real(mutation));
             }
 
-            match &callback {
+            let result = match &callback {
                 Some(cb) => ga.run_with_callback(|generation, best| {
                     call_generation_callback(cb, &callback_error, generation, best)
                 }),
                 None => ga.run(),
-            }
+            };
+            let snapshot = self
+                .capture_population
+                .then(|| flatten_populations(std::iter::once(ga.population())));
+            (result, snapshot)
         });
+        let (result, snapshot) = result;
 
         if let Some(err) = callback_error.lock().unwrap().take() {
             return Err(err);
@@ -844,7 +906,10 @@ impl PyGeneticAlgorithm {
             )));
         }
 
-        Ok(PyGaResult::from(result))
+        let mut result = PyGaResult::from(result);
+        result.final_population = snapshot;
+        result.genome_length = self.config.genome_length;
+        Ok(result)
     }
 }
 
@@ -886,6 +951,7 @@ pub struct PyIslandModel {
     crossover: Option<RealCrossover>,
     mutation: Option<RealMutation>,
     initial_population: Option<Vec<Vec<f64>>>,
+    capture_population: bool,
 }
 
 #[pymethods]
@@ -914,6 +980,9 @@ impl PyIslandModel {
     ///     initial_population: Optional 2-D list of known candidates, at most
     ///         ``num_islands * island_population`` rows, distributed
     ///         round-robin across islands; remaining slots stay random.
+    ///     capture_population: When true, the result's ``final_population()``
+    ///         returns a copy of every final candidate, islands flattened in
+    ///         index order.
     #[new]
     #[pyo3(signature = (
         fitness_fn,
@@ -933,7 +1002,8 @@ impl PyIslandModel {
         seed = None,
         early_stopping = None,
         mutation_rate_end = None,
-        initial_population = None
+        initial_population = None,
+        capture_population = false
     ))]
     fn new(
         fitness_fn: PyObject,
@@ -954,6 +1024,7 @@ impl PyIslandModel {
         early_stopping: Option<usize>,
         mutation_rate_end: Option<f64>,
         initial_population: Option<Vec<Vec<f64>>>,
+        capture_population: bool,
     ) -> PyResult<Self> {
         let topo = topology.map(|t| t.inner).unwrap_or(MigrationTopology::Ring);
 
@@ -1008,6 +1079,7 @@ impl PyIslandModel {
             crossover: None,
             mutation: None,
             initial_population,
+            capture_population,
         })
     }
 
@@ -1061,13 +1133,18 @@ impl PyIslandModel {
                 model = model.with_mutation(MutationOperator::Real(mutation));
             }
 
-            match &callback {
+            let result = match &callback {
                 Some(cb) => model.run_with_callback(|generation, best| {
                     call_generation_callback(cb, &callback_error, generation, best)
                 }),
                 None => model.run(),
-            }
+            };
+            let snapshot = self
+                .capture_population
+                .then(|| flatten_populations(model.islands().iter()));
+            (result, snapshot)
         });
+        let (result, snapshot) = result;
 
         if let Some(err) = callback_error.lock().unwrap().take() {
             return Err(err);
@@ -1086,6 +1163,8 @@ impl PyIslandModel {
             best_genes: result.best_individual.genome.genes().to_vec(),
             island_best_fitness: result.island_best_fitness,
             fitness_history: result.fitness_history,
+            final_population: snapshot,
+            genome_length: self.config.genome_length,
         })
     }
 }
