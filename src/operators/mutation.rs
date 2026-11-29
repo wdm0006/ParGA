@@ -84,7 +84,12 @@ pub enum MutationOperator<G: Genome> {
 
 impl<G: Genome> Default for MutationOperator<G> {
     fn default() -> Self {
-        Self::Real(RealMutation::Gaussian(0.1))
+        // Polynomial mutation is the convergence-aware default for real
+        // genomes: perturbations concentrate near the gene's current value
+        // and stay bounds-aware, where a fixed-sigma Gaussian keeps kicking
+        // at a constant fraction of the static range. Binary/permutation
+        // defaults are unchanged.
+        Self::Real(RealMutation::Polynomial(20.0))
     }
 }
 
@@ -572,5 +577,83 @@ mod tests {
         let mut sorted: Vec<_> = genome.order().to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    // The eta is set from a literal in the default, so exact comparison is safe.
+    #[allow(clippy::float_cmp)]
+    fn test_default_real_mutation_is_polynomial() {
+        let MutationOperator::Real(RealMutation::Polynomial(eta)) =
+            MutationOperator::<RealGenome>::default()
+        else {
+            panic!("default real mutation is not polynomial")
+        };
+        assert_eq!(eta, 20.0);
+    }
+
+    #[test]
+    fn test_polynomial_displacement_shrinks_across_converging_run() {
+        // Model a converging population as genes moving toward the optimum
+        // at the upper bound: the further the gene has converged, the smaller
+        // the polynomial operator's mean absolute displacement. The
+        // fixed-sigma Gaussian this replaces has no such property — its mean
+        // displacement is constant at any converged position.
+        let (lo, hi) = (0.0, 1.0);
+        let stages = [0.2f64, 0.4, 0.6, 0.8, 0.99];
+        let genes_per_round = 4_000;
+        let rounds = 8;
+        let mut means = Vec::with_capacity(stages.len());
+        for &delta in &stages {
+            let lower = vec![lo; genes_per_round];
+            let upper = vec![hi; genes_per_round];
+            let mut rng = crate::rng::create_rng(Some(29));
+            let x = lo + delta * (hi - lo);
+            let mut total = 0.0f64;
+            for _ in 0..rounds {
+                let mut genome = RealGenome::new(vec![x; genes_per_round]);
+                RealMutation::Polynomial(20.0).mutate(&mut genome, 1.0, &lower, &upper, &mut rng);
+                total += genome.genes().iter().map(|&g| (g - x).abs()).sum::<f64>();
+            }
+            means.push(total / (rounds * genes_per_round) as f64);
+        }
+
+        for w in means.windows(2) {
+            assert!(
+                w[1] <= w[0] + 1.5e-3,
+                "polynomial displacement rose as the population converged: {means:?}"
+            );
+        }
+        assert!(
+            means[means.len() - 1] < means[0] * 0.8,
+            "displacement did not materially shrink across the converging run: {means:?}"
+        );
+    }
+
+    #[test]
+    fn test_default_operators_match_explicit_sbx_polynomial() {
+        // Only unset behavior changes: a run relying on the defaults and a
+        // run passing SBX(20) + Polynomial(20) explicitly must be identical
+        // on the same seed.
+        let run = |explicit: bool| -> Vec<f64> {
+            let fitness = fitness_fn(|g: &RealGenome| g.genes().iter().map(|x| x * x).sum::<f64>());
+            let config = GaConfig::builder()
+                .population_size(30)
+                .genome_length(6)
+                .generations(40)
+                .seed(1234)
+                .build()
+                .unwrap();
+            let mut ga = GeneticAlgorithm::new(config, fitness).unwrap();
+            if explicit {
+                ga = ga
+                    .with_crossover(CrossoverOperator::Real(RealCrossover::SimulatedBinary(
+                        20.0,
+                    )))
+                    .with_mutation(MutationOperator::Real(RealMutation::Polynomial(20.0)));
+            }
+            ga.run().fitness_history
+        };
+
+        assert_eq!(run(false), run(true));
     }
 }

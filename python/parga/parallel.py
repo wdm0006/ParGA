@@ -75,8 +75,8 @@ _CROSSOVER_KINDS = (
 )
 _MUTATION_KINDS = ("gaussian", "uniform", "polynomial", "boundary")
 
-_DEFAULT_CROSSOVER = ("blend", {"alpha": 0.5})
-_DEFAULT_MUTATION = ("gaussian", {"sigma": 0.1})
+_DEFAULT_CROSSOVER = ("simulated_binary", {"eta": 20.0})
+_DEFAULT_MUTATION = ("polynomial", {"eta": 20.0})
 
 
 def _resolve_operator(
@@ -419,10 +419,10 @@ class ParallelGA:
         selection_method: Optional ``SelectionMethod`` replacing tournament
             selection. None (default) uses tournament selection of
             ``tournament_size``.
-        crossover_method: Optional ``CrossoverMethod`` replacing BLX-alpha
-            (alpha 0.5).
-        mutation_method: Optional ``MutationMethod`` replacing Gaussian
-            mutation (sigma 0.1 of each gene's range).
+        crossover_method: Optional ``CrossoverMethod`` replacing simulated
+            binary crossover (eta 20.0).
+        mutation_method: Optional ``MutationMethod`` replacing polynomial
+            mutation (eta 20.0).
         restart_on_stagnation: Re-randomize every non-elite individual each
             time this many consecutive generations pass without improvement.
             When set, ``early_stopping`` is ignored (as in the Rust engine).
@@ -617,7 +617,7 @@ class ParallelGA:
         parent2: np.ndarray,
         rng: np.random.Generator,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Cross two parents with the configured operator (BLX-alpha by default)."""
+        """Cross two parents with the configured operator (SBX by default)."""
         if rng.random() > self.crossover_rate:
             return parent1.copy(), parent2.copy()
 
@@ -876,8 +876,9 @@ class ParallelIslandModel:
             the configured generations. None (default) keeps the rate fixed.
         selection_method: Optional ``SelectionMethod`` replacing tournament
             selection (within each island).
-        crossover_method: Optional ``CrossoverMethod`` replacing BLX-alpha.
-        mutation_method: Optional ``MutationMethod`` replacing Gaussian
+        crossover_method: Optional ``CrossoverMethod`` replacing simulated
+            binary crossover.
+        mutation_method: Optional ``MutationMethod`` replacing polynomial
             mutation.
         **kwargs: Additional arguments passed to each island's GA.
     """
