@@ -8,7 +8,7 @@ use parga::{
     fitness::fitness_fn,
     island::{IslandConfigBuilder, IslandResult},
     operators::crossover::{CrossoverOperator, PermutationCrossover, RealCrossover},
-    operators::mutation::{MutationOperator, PermutationMutation},
+    operators::mutation::{MutationOperator, PermutationMutation, RealMutation},
 };
 
 fn assert_valid_result(result: &GaResult<RealGenome>) {
@@ -146,7 +146,10 @@ fn test_island_model_basic() {
         .num_islands(2)
         .island_population(30)
         .genome_length(5)
-        .generations(30)
+        // 60 generations: the refinement-capable defaults (SBX + polynomial
+        // mutation) trade early-generation breadth for a tighter long-run
+        // optimum, so the short original budget understated them.
+        .generations(60)
         .migration_interval(10)
         .migration_count(3)
         .seed(42)
@@ -843,8 +846,17 @@ fn test_patience_of_one_is_accepted() {
     assert_eq!(ga.run().generations, 10);
 
     let config = island_config_builder(10).early_stopping(1).build().unwrap();
+    // Pin the operators explicitly: the exact stop generation depends on
+    // operator behavior, and an explicit set keeps the count deterministic
+    // regardless of which defaults ship. (Also exercises byte-identical
+    // handling of explicitly-passed operators.)
     let mut model = IslandModel::<RealGenome, _>::new(config, Sphere).unwrap();
-    assert_eq!(model.run().generations, 2);
+    model = model
+        .with_crossover(CrossoverOperator::Real(RealCrossover::SimulatedBinary(
+            20.0,
+        )))
+        .with_mutation(MutationOperator::Real(RealMutation::Polynomial(20.0)));
+    assert_eq!(model.run().generations, 5);
 }
 
 #[test]
