@@ -171,6 +171,39 @@ class TestFitnessPickling:
         finally:
             fn.__module__ = original
 
+    def test_pytest_style_synthetic_package_falls_back_to_by_value(
+        self, tmp_path, monkeypatch
+    ):
+        """pytest's importlib mode registers a synthetic parent package in
+        sys.modules; it is importable in this interpreter but NOT in a
+        spawned worker, because its directory is not on sys.path."""
+        package = types.ModuleType("parga_d2_synthetic_pkg")
+        package.__path__ = [str(tmp_path / "parga_d2_synthetic_pkg")]
+        package.__file__ = str(tmp_path / "parga_d2_synthetic_pkg" / "__init__.py")
+        monkeypatch.setitem(sys.modules, "parga_d2_synthetic_pkg", package)
+
+        fn = sphere_fitness
+        original = fn.__module__
+        fn.__module__ = "parga_d2_synthetic_pkg.fitness"
+        try:
+            assert parallel_module._can_pickle_by_reference(fn) is False
+            # By-value fallback still produces a working end-to-end run.
+            result = _ga(fitness=fn).run()
+            assert np.isfinite(result.best_fitness)
+        finally:
+            fn.__module__ = original
+
+    def test_top_level_module_on_sys_path_uses_by_reference(self, tmp_path, monkeypatch):
+        module_file = tmp_path / "parga_d2_top.py"
+        module_file.write_text(
+            "import numpy as np\n"
+            "def fitness(genes):\n"
+            "    return -float(np.sum(np.asarray(genes) ** 2))\n"
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        module = importlib.import_module("parga_d2_top")
+        assert parallel_module._can_pickle_by_reference(module.fitness) is True
+
 
 class TestIslandVariant:
     def test_island_lazy_and_reuse_behavior(self, pool_counter):

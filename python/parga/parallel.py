@@ -22,14 +22,14 @@ Example:
 
 from __future__ import annotations
 
-import importlib.util
+import importlib.machinery
 import math
 import multiprocessing as mp
-import os
 import sys
 import threading
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from typing import Callable
 
 # Use cloudpickle for better function serialization (handles lambdas, closures)
@@ -330,11 +330,16 @@ def _validate_selection(selection: tuple[str, dict] | None, population: int) -> 
 def _can_pickle_by_reference(fitness_fn: Callable) -> bool:
     """Whether ``fitness_fn`` can be pickled by reference for workers.
 
-    True when the defining module is a real importable module: spawned
-    workers inherit the parent's ``sys.path``, so a module that resolves
-    through ``sys.path`` here imports there too. Functions defined in
-    ``__main__``, notebooks, or dynamically created modules fail the check
-    and fall back to by-value serialization.
+    True when a fresh interpreter could import the function's top-level
+    module off ``sys.path`` and land on exactly the module this function
+    came from: spawned workers inherit the parent's ``sys.path`` and
+    working directory, so that predicts worker importability. The check
+    deliberately bypasses import-system caches (``sys.modules``): pytest's
+    importlib mode, notebooks, and dynamic module tricks can make a
+    module resolvable in *this* interpreter that no worker could import.
+    Everything that fails the check — ``__main__``, scripts, notebooks,
+    test suites whose package is not on ``sys.path`` — falls back to
+    by-value serialization.
     """
     module_name = getattr(fitness_fn, "__module__", None)
     if not module_name or module_name == "__main__":
@@ -343,15 +348,40 @@ def _can_pickle_by_reference(fitness_fn: Callable) -> bool:
     module_file = getattr(module, "__file__", None)
     if module is None or not module_file:
         return False
+    module_file = Path(module_file).resolve()
+    if module_file.name == "__init__.py":
+        # The function lives in a package __init__: the import root is the
+        # package's parent directory.
+        top_pkg_dir = module_file.parent
+        top_name = top_pkg_dir.name
+        top_dir = top_pkg_dir.parent
+        expected = top_pkg_dir / "__init__.py"
+    else:
+        parts = module_name.split(".")
+        top_name = parts[0]
+        # Walk from the module file up to the top-level package root: for
+        # ``pkg.sub.mod`` at <root>/pkg/sub/mod.py, ``import pkg`` needs
+        # <root> on ``sys.path``.
+        top_dir = module_file.parent
+        for _ in parts[1:]:
+            top_dir = top_dir.parent
+        top_pkg_dir = top_dir / top_name
+        expected = (
+            top_pkg_dir / "__init__.py"
+            if len(parts) > 1
+            else top_pkg_dir.parent / (top_pkg_dir.name + ".py")
+        )
     try:
-        spec = importlib.util.find_spec(module_name)
-    except (ImportError, AttributeError, ValueError):
+        # PathFinder scans ``sys.path`` directly, without consulting
+        # ``sys.modules`` — exactly what a spawned worker will do.
+        spec = importlib.machinery.PathFinder.find_spec(top_name)
+    except (ImportError, ValueError):
         return False
     if spec is None or not spec.origin:
         return False
     # Guard against shadowing: the module the workers will import must be
     # the one this function actually came from.
-    return os.path.realpath(spec.origin) == os.path.realpath(module_file)
+    return Path(spec.origin).resolve() == expected.resolve()
 
 
 def _dumps_fitness_fn(fitness_fn: Callable) -> bytes:
