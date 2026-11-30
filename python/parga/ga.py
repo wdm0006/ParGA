@@ -62,6 +62,7 @@ OPTION_SUPPORTED_STRATEGIES = {
     "restart_on_stagnation": ("rust", "parallel"),
     "local_search_iters": ("rust",),
     "random_immigrants": ("rust", "parallel"),
+    "duplicate_repair": ("rust", "parallel"),
     "migration_topology": ("rust_island", "parallel_island"),
 }
 
@@ -172,6 +173,18 @@ class GA:
                 ``ValueError``.
         mutation_rate: Probability of mutation per gene (default: 0.01).
         crossover_rate: Probability of crossover (default: 0.8).
+        duplicate_repair: Opt-in offspring duplicate repair, mirroring
+                pymoo's ``eliminate_duplicates=True``. ``None`` (default) and
+                ``"off"`` disable it; ``"exact"`` collides on exact gene
+                equality; a positive float collides on genes quantized to
+                that tolerance. After crossover/mutation and before
+                evaluation, an offspring colliding with any member of the
+                next population is replaced with a fresh in-bounds random
+                genome — so the repair never costs a fitness evaluation and
+                acts as continuous diversity injection on converged
+                populations. Applied by the ``rust`` and ``parallel``
+                strategies; ``islands > 1`` drops it (with a warning from
+                ``run()``).
         seed: Random seed for reproducibility.
         verbose: Print strategy selection info (default: False).
         callback: Optional ``callback(generation, best_fitness, best_genes)``
@@ -215,7 +228,9 @@ class GA:
         - `restart_on_stagnation` and `random_immigrants` are applied by
           `rust` and `parallel`; `local_search_iters` by `rust` only. They
           are single-population settings that neither island strategy
-          accepts, so `islands > 1` drops them.
+          accepts, so `islands > 1` drops them. `duplicate_repair` is
+          likewise single-population-only: applied by `rust` and `parallel`,
+          dropped by the island strategies.
 
         `early_stopping` and `mutation_rate_end` are applied by every
         strategy, so they are never part of that warning.
@@ -275,6 +290,7 @@ class GA:
         local_search_iters: int | None = None,
         mutation_rate_end: float | None = None,
         random_immigrants: int | None = None,
+        duplicate_repair: float | str | None = None,
         callback: Callable[[int, float, np.ndarray], bool | None] | None = None,
         initial_population: np.ndarray | None = None,
         capture_population: bool = False,
@@ -316,9 +332,7 @@ class GA:
                 self.lower_bounds = [float(value) for value in bounds[0]]
                 self.upper_bounds = [float(value) for value in bounds[1]]
             except (TypeError, ValueError) as error:
-                raise ValueError(
-                    "bounds must contain numeric lower and upper values"
-                ) from error
+                raise ValueError("bounds must contain numeric lower and upper values") from error
 
         validation_args = {
             "genome_length": genome_length,
@@ -332,6 +346,7 @@ class GA:
             "random_immigrants": random_immigrants,
             "early_stopping": early_stopping,
             "restart_on_stagnation": restart_on_stagnation,
+            "duplicate_repair": duplicate_repair,
         }
         validate_ga_config(population_size=population_size, **validation_args)
         if islands <= 0:
@@ -366,6 +381,7 @@ class GA:
         self.local_search_iters = local_search_iters
         self.mutation_rate_end = mutation_rate_end
         self.random_immigrants = random_immigrants
+        self.duplicate_repair = duplicate_repair
 
         # Will be set after strategy selection
         self._strategy: str | None = None
@@ -509,6 +525,7 @@ class GA:
             local_search_iters=self.local_search_iters,
             mutation_rate_end=self.mutation_rate_end,
             random_immigrants=self.random_immigrants,
+            duplicate_repair=self.duplicate_repair,
             initial_population=self._initial_rows(),
             capture_population=self.capture_population,
         )
@@ -551,6 +568,7 @@ class GA:
             initial_population=self.initial_population,
             restart_on_stagnation=self.restart_on_stagnation,
             random_immigrants=self.random_immigrants,
+            duplicate_repair=self.duplicate_repair,
             capture_population=self.capture_population,
         )
         result = ga.run(self.callback)

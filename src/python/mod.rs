@@ -22,7 +22,7 @@ use crate::operators::{
     selection::SelectionOperator,
 };
 use crate::population::{Individual, Population};
-use crate::{GaConfig, GaResult, GeneticAlgorithm};
+use crate::{DuplicateRepair, GaConfig, GaResult, GeneticAlgorithm};
 
 /// Configure the rayon global thread pool size.
 ///
@@ -723,6 +723,34 @@ fn call_generation_callback(
     })
 }
 
+/// Parses the Python-facing ``duplicate_repair`` argument.
+///
+/// Accepts ``None`` / ``"off"`` (disabled), ``"exact"``, or a positive float
+/// tolerance. Invalid values raise ``ValueError``.
+fn parse_duplicate_repair(value: Option<&Bound<'_, PyAny>>) -> PyResult<DuplicateRepair> {
+    let Some(value) = value else {
+        return Ok(DuplicateRepair::Off);
+    };
+    if value.is_none() {
+        return Ok(DuplicateRepair::Off);
+    }
+    if let Ok(text) = value.extract::<String>() {
+        return match text.as_str() {
+            "off" => Ok(DuplicateRepair::Off),
+            "exact" => Ok(DuplicateRepair::Exact),
+            other => Err(PyValueError::new_err(format!(
+                "duplicate_repair must be 'off', 'exact', or a positive float, got {other:?}"
+            ))),
+        };
+    }
+    if let Ok(tolerance) = value.extract::<f64>() {
+        return Ok(DuplicateRepair::Tolerance(tolerance));
+    }
+    Err(PyValueError::new_err(
+        "duplicate_repair must be 'off', 'exact', or a positive float tolerance",
+    ))
+}
+
 /// Standard genetic algorithm.
 #[pyclass(name = "GeneticAlgorithm")]
 pub struct PyGeneticAlgorithm {
@@ -756,6 +784,12 @@ impl PyGeneticAlgorithm {
     ///         individuals; clamped to the bounds.
     ///     capture_population: When true, the result's ``final_population()``
     ///         returns a copy of every final candidate (one row each).
+    ///     duplicate_repair: Opt-in offspring duplicate repair: ``None`` or
+    ///         ``"off"`` disables it (default), ``"exact"`` collides on exact
+    ///         gene equality, a positive float collides on genes quantized to
+    ///         that tolerance. Duplicate offspring are replaced with fresh
+    ///         in-bounds random genomes before evaluation, at no extra fitness
+    ///         evaluations.
     #[new]
     #[pyo3(signature = (
         fitness_fn,
@@ -775,7 +809,8 @@ impl PyGeneticAlgorithm {
         mutation_rate_end = None,
         random_immigrants = None,
         initial_population = None,
-        capture_population = false
+        capture_population = false,
+        duplicate_repair = None
     ))]
     fn new(
         fitness_fn: PyObject,
@@ -796,6 +831,7 @@ impl PyGeneticAlgorithm {
         random_immigrants: Option<usize>,
         initial_population: Option<Vec<Vec<f64>>>,
         capture_population: bool,
+        duplicate_repair: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut builder = GaConfig::builder();
         builder
@@ -831,6 +867,7 @@ impl PyGeneticAlgorithm {
         if let Some(ri) = random_immigrants {
             builder.random_immigrants(ri);
         }
+        builder.duplicate_repair(parse_duplicate_repair(duplicate_repair)?);
 
         let config = builder
             .build()
