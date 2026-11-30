@@ -461,7 +461,11 @@ class TestOptimization:
             genome_length=10,
             num_islands=4,
             island_population=50,
-            generations=50,
+            # 100 generations: the refinement-capable defaults (BLX-alpha +
+            # polynomial mutation) contract early generations more slowly
+            # and refine further late, so the original budget understated
+            # the reachable optimum.
+            generations=100,
             migration_interval=10,
             migration_count=5,
             seed=42,
@@ -800,7 +804,9 @@ class TestFacade:
         }
         early = GA(simple_fitness, early_stopping=1, **settings).run()
         assert early.strategy == "rust"
-        assert early.generations == 3
+        # The stop generation tracks the shipped defaults (2 under the
+        # BLX-alpha + polynomial set pinned by benchmarks/results/sweep.csv).
+        assert early.generations == 2
 
         restart = GA(simple_fitness, restart_on_stagnation=1, **settings).run()
         assert restart.generations == 10
@@ -1838,18 +1844,23 @@ class TestParallelEngineOperators:
             "upper_bounds": [5.0] * 4,
         }
 
-    def test_default_run_is_bit_identical_to_pre_override_engine(self):
-        """Values recorded from master before operator overrides existed."""
+    def test_default_run_is_bit_identical_to_recorded_defaults(self):
+        """Values recorded after the D3 default-operator change (BLX-alpha(0.5)
+        + polynomial(20), pinned by benchmarks/results/sweep.csv); guards
+        against unintentional default drift."""
         with pytest.warns(DeprecationWarning):
             result = ParallelGA(**self._ga_kwargs()).run()
-        assert result.best_fitness == pytest.approx(-0.3912107980672784, rel=1e-12)
+        assert result.best_fitness == pytest.approx(-0.7620170928150894, rel=1e-12)
         np.testing.assert_allclose(
             result.best_genes(),
-            [-0.5202995163033445, -0.2828782234052866, 0.07323208405840687, 0.1873931268465184],
+            [0.30284098962187533, -0.43719622936266367, -0.039225042567578194, -0.6911043921771685],
             rtol=1e-12,
         )
 
-    def test_island_default_run_is_bit_identical_to_pre_override_engine(self):
+    def test_island_default_run_is_bit_identical_to_recorded_defaults(self):
+        """Recorded after the D3 default-operator change (BLX-alpha(0.5) +
+        polynomial(20), pinned by benchmarks/results/sweep.csv); guards
+        against unintentional default drift."""
         with pytest.warns(DeprecationWarning):
             result = ParallelIslandModel(
                 neg_sphere,
@@ -1866,7 +1877,7 @@ class TestParallelEngineOperators:
                 lower_bounds=[-5.0] * 4,
                 upper_bounds=[5.0] * 4,
             ).run()
-        assert result.best_fitness == pytest.approx(-0.28062251338167354, rel=1e-12)
+        assert result.best_fitness == pytest.approx(-1.7585402279997833, rel=1e-12)
 
     def test_explicit_default_operators_match_no_override(self):
         with pytest.warns(DeprecationWarning):
@@ -1875,7 +1886,7 @@ class TestParallelEngineOperators:
             explicit = ParallelGA(
                 **self._ga_kwargs(),
                 crossover_method=CrossoverMethod.blend(0.5),
-                mutation_method=MutationMethod.gaussian(0.1),
+                mutation_method=MutationMethod.polynomial(20.0),
             ).run()
         assert explicit.best_fitness == base.best_fitness
         np.testing.assert_array_equal(explicit.best_genes(), base.best_genes())

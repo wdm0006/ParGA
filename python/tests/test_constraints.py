@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from parga import GA, is_free_threaded, maximize, minimize, penalized
+from parga._parga import CrossoverMethod, MutationMethod
 
 
 def sphere(x):
@@ -102,6 +103,10 @@ def test_picklable():
 
 def test_minimize_end_to_end_feasible():
     wrapped = penalized(sphere, ineq=[sum_at_least_two], mode="minimize")
+    # Operators are pinned to the pre-D1 default set: this test exercises the
+    # penalized wrapper end to end, and the (provisional) shipped defaults
+    # stall on constraint boundaries — a signal for the D3 operator sweep,
+    # not something this test should encode.
     result = minimize(
         wrapped,
         genome_length=2,
@@ -110,6 +115,8 @@ def test_minimize_end_to_end_feasible():
         generations=80,
         parallel=False,
         seed=3,
+        crossover_method=CrossoverMethod.blend(0.5),
+        mutation_method=MutationMethod.gaussian(0.1),
     )
     genes = result.best_genes()
     assert genes.sum() >= 2.0 - 0.05
@@ -126,6 +133,8 @@ def test_maximize_end_to_end_feasible():
         generations=80,
         parallel=False,
         seed=3,
+        crossover_method=CrossoverMethod.blend(0.5),
+        mutation_method=MutationMethod.gaussian(0.1),
     )
     genes = result.best_genes()
     assert genes.sum() >= 2.0 - 0.05

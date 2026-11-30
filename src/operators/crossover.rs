@@ -83,7 +83,16 @@ pub enum CrossoverOperator<G: Genome> {
 
 impl<G: Genome> Default for CrossoverOperator<G> {
     fn default() -> Self {
-        Self::Real(RealCrossover::TwoPoint)
+        // BLX-alpha is the refinement-capable default for real-valued genomes:
+        // blending contracts with the population while the alpha-hull retains
+        // exploration breadth, unlike segment-swap crossovers whose offspring
+        // are bounded by parental alleles. The operator sweep
+        // (benchmarks/results/sweep.csv, 2026-11-30) measured BLX-0.5 +
+        // polynomial mutation as the most robust configuration across
+        // sphere/rastrigin/rosenbrock/ackley at 10-D and 30-D; SBX eta=20
+        // showed constraint-boundary stalls under spread-scaled mutation.
+        // Binary/permutation defaults are unchanged.
+        Self::Real(RealCrossover::Blend(0.5))
     }
 }
 
@@ -770,5 +779,91 @@ mod tests {
 
         assert_is_permutation(&child1, 8);
         assert_is_permutation(&child2, 8);
+    }
+
+    #[test]
+    // The alpha is set from a literal in the default, so exact comparison is safe.
+    #[allow(clippy::float_cmp)]
+    fn test_default_real_crossover_is_blend() {
+        let CrossoverOperator::Real(RealCrossover::Blend(alpha)) =
+            CrossoverOperator::<RealGenome>::default()
+        else {
+            panic!("default real crossover is not BLX")
+        };
+        assert_eq!(alpha, 0.5);
+    }
+
+    #[test]
+    fn test_sbx_identical_parents_yield_parents() {
+        let p = RealGenome::new(vec![2.5, -3.0, 7.25, 0.0]);
+        let mut rng = crate::rng::create_rng(Some(42));
+
+        let (c1, c2) = RealCrossover::SimulatedBinary(20.0).crossover(&p, &p, &mut rng);
+        assert_eq!(c1.genes(), p.genes());
+        assert_eq!(c2.genes(), p.genes());
+    }
+
+    #[test]
+    fn test_sbx_eta20_offspring_near_parental_hull() {
+        // SBX extrapolates beyond the parental interval with a polynomial
+        // tail whose width is controlled by eta. At eta=20 the tail is thin,
+        // so offspring overshoot of the parental hull stays a small fraction
+        // of the parental gap.
+        let mut rng = crate::rng::create_rng(Some(7));
+        let mut max_overshoot = 0.0f64;
+        for _ in 0..4_000 {
+            let p1 = RealGenome::new(vec![
+                rng.gen_range(-10.0..=10.0),
+                rng.gen_range(-10.0..=10.0),
+            ]);
+            let p2 = RealGenome::new(vec![
+                rng.gen_range(-10.0..=10.0),
+                rng.gen_range(-10.0..=10.0),
+            ]);
+            let (c1, c2) = RealCrossover::SimulatedBinary(20.0).crossover(&p1, &p2, &mut rng);
+
+            for child in [c1, c2] {
+                for i in 0..2 {
+                    let lo = p1.genes()[i].min(p2.genes()[i]);
+                    let hi = p1.genes()[i].max(p2.genes()[i]);
+                    let gap = (hi - lo).max(1e-12);
+                    let overshoot =
+                        ((child.genes()[i] - hi).max(lo - child.genes()[i])).max(0.0) / gap;
+                    max_overshoot = max_overshoot.max(overshoot);
+                }
+            }
+        }
+
+        assert!(
+            max_overshoot < 1.0,
+            "SBX(20) offspring strayed too far from the parental hull: max overshoot {max_overshoot}"
+        );
+    }
+
+    #[test]
+    fn test_sbx_higher_eta_shrinks_offspring_dispersion() {
+        let mean_dispersion = |eta: f64| -> f64 {
+            let mut rng = crate::rng::create_rng(Some(3));
+            let p1 = RealGenome::new(vec![-4.0; 500]);
+            let p2 = RealGenome::new(vec![4.0; 500]);
+            let mut total = 0.0f64;
+            for _ in 0..200 {
+                let (c1, _) = RealCrossover::SimulatedBinary(eta).crossover(&p1, &p2, &mut rng);
+                total += c1.genes().iter().map(|g| (g + 4.0).abs()).sum::<f64>();
+            }
+            total / (200.0 * 500.0)
+        };
+
+        let low_eta = mean_dispersion(2.0);
+        let high_eta = mean_dispersion(50.0);
+        assert!(
+            high_eta < low_eta,
+            "expected tighter offspring at higher eta: eta=2 {low_eta}, eta=50 {high_eta}"
+        );
+        // The parental gap is 8; at eta=50 offspring should stay well inside it.
+        assert!(
+            high_eta < 4.0,
+            "eta=50 offspring dispersion {high_eta} is not concentrated near the parents"
+        );
     }
 }
