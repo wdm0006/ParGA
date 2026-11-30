@@ -76,6 +76,7 @@ _CROSSOVER_KINDS = (
     "blend",
     "simulated_binary",
     "arithmetic",
+    "differential",
 )
 _MUTATION_KINDS = ("gaussian", "uniform", "polynomial", "spread_gaussian", "boundary")
 
@@ -254,14 +255,42 @@ def _select_indices(
     return order[picks]
 
 
+def _differential_offspring(
+    best: np.ndarray,
+    donors: list[np.ndarray],
+    f: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """DE best/1-bin trial vector: ``best + f * (r0 - r1)``.
+
+    Donors are two distinct fresh random draws per offspring; the caller
+    clips the result to bounds, as for the other crossover kinds.
+    """
+    n = len(donors)
+    if n < 2:
+        return best.copy()
+    i0 = int(rng.integers(0, n))
+    i1 = int(rng.integers(0, n - 1))
+    if i1 >= i0:
+        i1 += 1
+    return best + f * (donors[i0] - donors[i1])
+
+
 def _recombine(
     kind: str,
     params: dict,
     parent1: np.ndarray,
     parent2: np.ndarray,
     rng: np.random.Generator,
+    best: np.ndarray | None = None,
+    donors: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross two parents with the given real-valued operator (unclipped)."""
+    """Cross two parents with the given real-valued operator (unclipped).
+
+    The ``differential`` kind ignores the parents and builds each child from
+    the population context instead: ``best`` (the population's fittest
+    genome) plus fresh random ``donors`` rows, mirroring the Rust engine.
+    """
     n = len(parent1)
     if kind == "blend":
         alpha = params["alpha"]
@@ -296,6 +325,16 @@ def _recombine(
         return (
             alpha * parent1 + (1.0 - alpha) * parent2,
             (1.0 - alpha) * parent1 + alpha * parent2,
+        )
+    if kind == "differential":
+        if best is None or donors is None:
+            raise ValueError(
+                "differential crossover requires population context (best and donors)"
+            )
+        f = params["f"]
+        return (
+            _differential_offspring(best, donors, f, rng),
+            _differential_offspring(best, donors, f, rng),
         )
     raise ValueError(f"unsupported crossover kind {kind!r}")
 
@@ -919,12 +958,14 @@ class ParallelGA:
         parent1: np.ndarray,
         parent2: np.ndarray,
         rng: np.random.Generator,
+        best: np.ndarray | None = None,
+        donors: list[np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Cross two parents with the configured operator (BLX-alpha by default)."""
         if rng.random() > self.crossover_rate:
             return parent1.copy(), parent2.copy()
 
-        child1, child2 = _recombine(*self._crossover_op, parent1, parent2, rng)
+        child1, child2 = _recombine(*self._crossover_op, parent1, parent2, rng, best, donors)
 
         child1 = np.clip(child1, self.lower_bounds, self.upper_bounds)
         child2 = np.clip(child2, self.lower_bounds, self.upper_bounds)
@@ -1038,7 +1079,13 @@ class ParallelGA:
                         parent1 = population[next(picks)].copy()
                         parent2 = population[next(picks)].copy()
 
-                    child1, child2 = self._crossover(parent1, parent2, rng)
+                    child1, child2 = self._crossover(
+                        parent1,
+                        parent2,
+                        rng,
+                        best=population[int(np.argmax(fitness))],
+                        donors=population,
+                    )
 
                     child1 = self._mutate(child1, rng, mutation_rate, effective_mutation_op)
                     child2 = self._mutate(child2, rng, mutation_rate, effective_mutation_op)
@@ -1436,7 +1483,14 @@ class ParallelIslandModel:
                         parent2 = island[p2_idx]
 
                         if rng.random() < self.crossover_rate:
-                            child1, child2 = _recombine(*self._crossover_op, parent1, parent2, rng)
+                            child1, child2 = _recombine(
+                                *self._crossover_op,
+                                parent1,
+                                parent2,
+                                rng,
+                                best=island[int(np.argmax(fitness))],
+                                donors=island,
+                            )
                             child1 = np.clip(child1, self.lower_bounds, self.upper_bounds)
                             child2 = np.clip(child2, self.lower_bounds, self.upper_bounds)
                         else:

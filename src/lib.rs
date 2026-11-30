@@ -65,7 +65,7 @@ pub use fitness::FitnessFunction;
 pub use genome::{BinaryGenome, Genome, PermutationGenome, RealGenome};
 pub use island::{IslandConfig, IslandModel, MigrationTopology};
 pub use operators::{
-    crossover::{Crossover, CrossoverOperator},
+    crossover::{differential_children, Crossover, CrossoverOperator, RealCrossover},
     mutation::{Mutation, MutationOperator},
     selection::{Selection, SelectionOperator},
 };
@@ -520,12 +520,26 @@ where
             &self.cached_lower,
             &self.cached_upper,
         );
+        // DE-style difference crossover ignores the selected parents and
+        // works off the whole population (best base + fresh random donors).
+        let differential_f = match &self.crossover {
+            CrossoverOperator::Real(RealCrossover::Differential { f }) => Some(*f),
+            _ => None,
+        };
         for chunk in parents.chunks(2) {
             if chunk.len() == 2 {
                 let (mut child1, mut child2) = if self.rng.gen::<f64>() < self.config.crossover_rate
                 {
-                    self.crossover
-                        .crossover(&chunk[0].genome, &chunk[1].genome, &mut self.rng)
+                    match differential_f {
+                        Some(f) => {
+                            differential_children(self.population.individuals(), f, &mut self.rng)
+                        }
+                        None => self.crossover.crossover(
+                            &chunk[0].genome,
+                            &chunk[1].genome,
+                            &mut self.rng,
+                        ),
+                    }
                 } else {
                     (chunk[0].genome.clone(), chunk[1].genome.clone())
                 };

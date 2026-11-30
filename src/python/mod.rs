@@ -364,6 +364,21 @@ impl PyCrossoverMethod {
         }
     }
 
+    /// Differential-evolution style crossover (best/1-bin) with scaling
+    /// factor ``f``: offspring are ``best + f * (r0 - r1)`` against the
+    /// population's best individual. Negative ``f`` is allowed; it must be
+    /// finite.
+    #[staticmethod]
+    #[pyo3(signature = (f=0.5))]
+    fn differential(f: f64) -> PyResult<Self> {
+        if !f.is_finite() {
+            return Err(PyValueError::new_err("f must be finite"));
+        }
+        Ok(Self {
+            inner: RealCrossover::Differential { f },
+        })
+    }
+
     /// Operator kind: the name of the factory that built it.
     #[getter]
     fn kind(&self) -> &'static str {
@@ -390,6 +405,7 @@ impl PyCrossoverMethod {
             RealCrossover::Blend(a) => ("blend", vec![("alpha", *a)]),
             RealCrossover::SimulatedBinary(e) => ("simulated_binary", vec![("eta", *e)]),
             RealCrossover::Arithmetic => ("arithmetic", vec![]),
+            RealCrossover::Differential { f } => ("differential", vec![("f", *f)]),
         }
     }
 }
