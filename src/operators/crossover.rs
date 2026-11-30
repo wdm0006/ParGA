@@ -3,6 +3,7 @@
 //! Crossover combines genetic material from two parents to create offspring.
 
 use crate::genome::{BinaryGenome, Genome, PermutationGenome, RealGenome};
+use crate::population::Individual;
 use bitvec::prelude::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,16 @@ pub enum RealCrossover {
 
     /// Arithmetic crossover (weighted average).
     Arithmetic,
+
+    /// Differential-evolution style crossover (best/1-bin shape) with
+    /// scaling factor `f`.
+    ///
+    /// Offspring are `child = x_best + f * (x_r0 - x_r1)` where `x_best` is
+    /// the population's best individual and `r0`/`r1` are fresh random
+    /// donor draws per child. This arm needs population context, so the GA
+    /// step paths (`GeneticAlgorithm::step`, island `evolve_population`)
+    /// special-case it and never reach the two-parent [`Crossover`] form.
+    Differential { f: f64 },
 }
 
 /// Available crossover methods for binary genomes.
@@ -267,8 +278,87 @@ impl Crossover<RealGenome> for RealCrossover {
 
                 (RealGenome::new(child1), RealGenome::new(child2))
             }
+
+            // DE-style difference crossover needs population context (a best
+            // base plus fresh random donors); the GA step paths special-case
+            // the arm and never reach this two-parent form. Here it
+            // degenerates to extrapolation along the parental difference.
+            Self::Differential { f } => {
+                let child1 =
+                    differential_offspring(parent1.genes(), parent1.genes(), parent2.genes(), *f);
+                let child2 =
+                    differential_offspring(parent2.genes(), parent2.genes(), parent1.genes(), *f);
+                (RealGenome::new(child1), RealGenome::new(child2))
+            }
         }
     }
+}
+
+/// Computes a differential-evolution trial genome: `best + f * (r0 - r1)`
+/// per gene.
+fn differential_offspring(best: &[f64], r0: &[f64], r1: &[f64], f: f64) -> Vec<f64> {
+    debug_assert_eq!(best.len(), r0.len());
+    debug_assert_eq!(best.len(), r1.len());
+    best.iter()
+        .zip(r0)
+        .zip(r1)
+        .map(|((&b, &a), &c)| b + f * (a - c))
+        .collect()
+}
+
+/// Produces two DE best/1-bin offspring from a population snapshot.
+///
+/// The base is the population's best individual (fitness is maximized); each
+/// child draws a fresh donor pair `(r0, r1)` of distinct random population
+/// members. The caller applies bounds clamping afterwards, exactly as for
+/// the two-parent crossover arms.
+///
+/// # Panics
+///
+/// Only via the internal `best_individual` lookup, which cannot fire: the
+/// empty-population case returns early above it. `differential_offspring`
+/// debug-asserts equal genome lengths.
+pub fn differential_children<G: Genome, R: Rng>(
+    individuals: &[Individual<G>],
+    f: f64,
+    rng: &mut R,
+) -> (G, G) {
+    if individuals.is_empty() {
+        return (G::default(), G::default());
+    }
+
+    let best_idx = individuals
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.fitness
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b.fitness.unwrap_or(f64::NEG_INFINITY))
+        })
+        .map(|(i, _)| i)
+        .expect("non-empty population has a best individual");
+    let best = individuals[best_idx].genome.as_f64_vec();
+
+    let n = individuals.len();
+    let child = |rng: &mut R| -> G {
+        // A fresh donor pair per child; the modulo shift keeps the two
+        // donors distinct without a resample loop.
+        let (i0, i1) = if n == 1 {
+            (0, 0)
+        } else {
+            let i0 = rng.gen_range(0..n);
+            let mut i1 = rng.gen_range(0..n - 1);
+            if i1 >= i0 {
+                i1 += 1;
+            }
+            (i0, i1)
+        };
+        let r0 = individuals[i0].genome.as_f64_vec();
+        let r1 = individuals[i1].genome.as_f64_vec();
+        G::from_f64_vec(differential_offspring(&best, &r0, &r1, f))
+    };
+
+    (child(rng), child(rng))
 }
 
 impl Crossover<BinaryGenome> for BinaryCrossover {
@@ -865,5 +955,107 @@ mod tests {
             high_eta < 4.0,
             "eta=50 offspring dispersion {high_eta} is not concentrated near the parents"
         );
+    }
+
+    // Donor math is fixed: best + f * (r0 - r1) per gene.
+    #[test]
+    fn test_differential_offspring_known_f() {
+        let best = [1.0, 2.0, 3.0];
+        let r0 = [3.0, 4.0, 5.0];
+        let r1 = [1.0, 0.0, 1.0];
+
+        let child = differential_offspring(&best, &r0, &r1, 0.5);
+        assert_eq!(child, vec![2.0, 4.0, 5.0]);
+
+        // Negative f extrapolates the other way.
+        let child = differential_offspring(&best, &r0, &r1, -1.0);
+        assert_eq!(child, vec![-1.0, -2.0, -1.0]);
+    }
+
+    #[test]
+    fn test_differential_two_parent_form_extrapolates() {
+        let p1 = RealGenome::new(vec![0.0, 0.0]);
+        let p2 = RealGenome::new(vec![10.0, 10.0]);
+        let mut rng = crate::rng::create_rng(Some(42));
+
+        let (c1, c2) = RealCrossover::Differential { f: 0.5 }.crossover(&p1, &p2, &mut rng);
+        assert_eq!(c1.genes(), &[-5.0, -5.0]);
+        assert_eq!(c2.genes(), &[15.0, 15.0]);
+    }
+
+    fn fixture_individuals() -> Vec<Individual<RealGenome>> {
+        (0..5)
+            .map(|i| {
+                let mut ind = Individual::new(RealGenome::new(vec![f64::from(i); 3]));
+                ind.fitness = Some(f64::from(i));
+                ind
+            })
+            .collect()
+    }
+
+    // With f = 0 the donor difference vanishes and every offspring is a
+    // copy of the population's best individual (fitness maximized).
+    #[test]
+    fn test_differential_children_f_zero_yields_best() {
+        let individuals = fixture_individuals();
+        let mut rng = crate::rng::create_rng(Some(42));
+
+        let (c1, c2) = differential_children(&individuals, 0.0, &mut rng);
+        assert_eq!(c1.genes(), &[4.0, 4.0, 4.0]);
+        assert_eq!(c2.genes(), &[4.0, 4.0, 4.0]);
+    }
+
+    // child - best must be the difference of two population rows (the
+    // donor pair), here exercised at f = 1 with a small tolerance for the
+    // float round-trip through from_f64_vec.
+    #[test]
+    fn test_differential_children_track_donor_difference() {
+        let individuals = fixture_individuals();
+        let best = individuals
+            .iter()
+            .max_by(|a, b| {
+                a.fitness
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&b.fitness.unwrap_or(f64::NEG_INFINITY))
+            })
+            .unwrap()
+            .genome
+            .clone();
+        let mut rng = crate::rng::create_rng(Some(7));
+
+        for _ in 0..50 {
+            let (c1, _) = differential_children(&individuals, 1.0, &mut rng);
+            let delta: Vec<f64> = c1
+                .genes()
+                .iter()
+                .zip(best.genes())
+                .map(|(a, b)| a - b)
+                .collect();
+            let found = individuals.iter().any(|r0| {
+                individuals.iter().any(|r1| {
+                    r0.genome
+                        .genes()
+                        .iter()
+                        .zip(r1.genome.genes())
+                        .zip(&delta)
+                        .all(|((&a, &b), &d)| (a - b - d).abs() < 1e-9)
+                })
+            });
+            assert!(found, "child delta {delta:?} is not a donor difference");
+        }
+    }
+
+    // Donors are drawn fresh per child, so repeated runs with distinct
+    // seeds spread over the donor space; a fixed seed must reproduce.
+    #[test]
+    fn test_differential_children_are_reproducible() {
+        let individuals = fixture_individuals();
+
+        let mut rng1 = crate::rng::create_rng(Some(42));
+        let mut rng2 = crate::rng::create_rng(Some(42));
+        let (a1, a2) = differential_children(&individuals, 0.7, &mut rng1);
+        let (b1, b2) = differential_children(&individuals, 0.7, &mut rng2);
+        assert_eq!(a1.genes(), b1.genes());
+        assert_eq!(a2.genes(), b2.genes());
     }
 }

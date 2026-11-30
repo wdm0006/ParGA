@@ -13,6 +13,7 @@ use crate::fitness::FitnessFunction;
 use crate::genome::Genome;
 use crate::operators::mutation::resolve_spread_mutation;
 use crate::operators::{
+    crossover::{differential_children, RealCrossover},
     Crossover, CrossoverOperator, Mutation, MutationOperator, Selection, SelectionOperator,
 };
 use crate::population::{Individual, Population};
@@ -818,11 +819,21 @@ fn evolve_population<G>(
         .cloned()
         .collect();
 
+    // DE-style difference crossover ignores the selected parents and works
+    // off the whole island population (best base + fresh random donors).
+    let differential_f = match crossover {
+        CrossoverOperator::Real(RealCrossover::Differential { f }) => Some(*f),
+        _ => None,
+    };
+
     // Crossover and mutation
     for chunk in parents.chunks(2) {
         if chunk.len() == 2 {
             let (mut child1, mut child2) = if rng.gen::<f64>() < config.crossover_rate {
-                crossover.crossover(&chunk[0].genome, &chunk[1].genome, &mut *rng)
+                match differential_f {
+                    Some(f) => differential_children(population.individuals(), f, rng),
+                    None => crossover.crossover(&chunk[0].genome, &chunk[1].genome, rng),
+                }
             } else {
                 (chunk[0].genome.clone(), chunk[1].genome.clone())
             };

@@ -105,6 +105,83 @@ fn test_real_crossover_offspring_stay_within_bounds() {
 }
 
 #[test]
+fn test_differential_crossover_offspring_stay_within_bounds() {
+    // A huge f blows every trial vector far past the bounds; clamping must
+    // pull the results back inside.
+    let config = GaConfig::builder()
+        .population_size(20)
+        .genome_length(4)
+        .generations(10)
+        .mutation_rate(0.0)
+        .crossover_rate(1.0)
+        .elitism(0)
+        .lower_bounds(vec![-1.0; 4])
+        .upper_bounds(vec![1.0; 4])
+        .seed(42)
+        .build()
+        .unwrap();
+
+    let fitness =
+        fitness_fn(|genome: &RealGenome| genome.genes().iter().map(|gene| gene.abs()).sum());
+    let mut ga = GeneticAlgorithm::new(config, fitness)
+        .unwrap()
+        .with_crossover(CrossoverOperator::Real(RealCrossover::Differential {
+            f: 1e6,
+        }));
+    let result = ga.run();
+
+    assert!(
+        result
+            .best_individual
+            .genome
+            .genes()
+            .iter()
+            .all(|gene| (-1.0..=1.0).contains(gene)),
+        "differential crossover produced an out-of-bounds best genome: {:?}",
+        result.best_individual.genome.genes()
+    );
+}
+
+#[test]
+fn test_differential_crossover_island_offspring_stay_within_bounds() {
+    let config = IslandConfig::builder()
+        .num_islands(2)
+        .island_population(30)
+        .genome_length(4)
+        .generations(20)
+        .mutation_rate(0.0)
+        .crossover_rate(1.0)
+        .elitism(0)
+        .lower_bounds(vec![-0.01; 4])
+        .upper_bounds(vec![0.01; 4])
+        .migration_interval(20)
+        .seed(42)
+        .build()
+        .unwrap();
+
+    let fitness =
+        fitness_fn(|genome: &RealGenome| genome.genes().iter().map(|gene| gene.abs()).sum());
+    let mut model =
+        IslandModel::new(config, fitness)
+            .unwrap()
+            .with_crossover(CrossoverOperator::Real(RealCrossover::Differential {
+                f: 1e6,
+            }));
+    let result = model.run();
+
+    assert!(
+        result
+            .best_individual
+            .genome
+            .genes()
+            .iter()
+            .all(|gene| (-0.01..=0.01).contains(gene)),
+        "island differential crossover produced an out-of-bounds best genome: {:?}",
+        result.best_individual.genome.genes()
+    );
+}
+
+#[test]
 fn test_island_real_crossover_offspring_stay_within_bounds() {
     let config = IslandConfig::builder()
         .num_islands(2)

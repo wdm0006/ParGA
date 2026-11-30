@@ -60,6 +60,7 @@ def _decayed_mutation_rate(
         return start
     return start + (generation / max(1, generations)) * (end - start)
 
+
 _SELECTION_KINDS = (
     "tournament",
     "roulette",
@@ -75,6 +76,7 @@ _CROSSOVER_KINDS = (
     "blend",
     "simulated_binary",
     "arithmetic",
+    "differential",
 )
 _MUTATION_KINDS = ("gaussian", "uniform", "polynomial", "spread_gaussian", "boundary")
 
@@ -134,9 +136,7 @@ def _resolve_operator(
         try:
             kind, params = operator.kind, operator.params  # type: ignore[attr-defined]
         except AttributeError as exc:
-            raise TypeError(
-                f"{family} must expose 'kind' and 'params', got {operator!r}"
-            ) from exc
+            raise TypeError(f"{family} must expose 'kind' and 'params', got {operator!r}") from exc
     if kind not in kinds:
         raise ValueError(
             f"{family} kind {kind!r} is not supported by the process-pool "
@@ -255,14 +255,42 @@ def _select_indices(
     return order[picks]
 
 
+def _differential_offspring(
+    best: np.ndarray,
+    donors: list[np.ndarray],
+    f: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """DE best/1-bin trial vector: ``best + f * (r0 - r1)``.
+
+    Donors are two distinct fresh random draws per offspring; the caller
+    clips the result to bounds, as for the other crossover kinds.
+    """
+    n = len(donors)
+    if n < 2:
+        return best.copy()
+    i0 = int(rng.integers(0, n))
+    i1 = int(rng.integers(0, n - 1))
+    if i1 >= i0:
+        i1 += 1
+    return best + f * (donors[i0] - donors[i1])
+
+
 def _recombine(
     kind: str,
     params: dict,
     parent1: np.ndarray,
     parent2: np.ndarray,
     rng: np.random.Generator,
+    best: np.ndarray | None = None,
+    donors: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross two parents with the given real-valued operator (unclipped)."""
+    """Cross two parents with the given real-valued operator (unclipped).
+
+    The ``differential`` kind ignores the parents and builds each child from
+    the population context instead: ``best`` (the population's fittest
+    genome) plus fresh random ``donors`` rows, mirroring the Rust engine.
+    """
     n = len(parent1)
     if kind == "blend":
         alpha = params["alpha"]
@@ -287,9 +315,7 @@ def _recombine(
     if kind == "simulated_binary":
         exponent = 1.0 / (params["eta"] + 1.0)
         u = rng.random(n)
-        beta = np.where(
-            u <= 0.5, (2.0 * u) ** exponent, (1.0 / (2.0 * (1.0 - u))) ** exponent
-        )
+        beta = np.where(u <= 0.5, (2.0 * u) ** exponent, (1.0 / (2.0 * (1.0 - u))) ** exponent)
         return (
             0.5 * ((1.0 + beta) * parent1 + (1.0 - beta) * parent2),
             0.5 * ((1.0 - beta) * parent1 + (1.0 + beta) * parent2),
@@ -299,6 +325,16 @@ def _recombine(
         return (
             alpha * parent1 + (1.0 - alpha) * parent2,
             (1.0 - alpha) * parent1 + alpha * parent2,
+        )
+    if kind == "differential":
+        if best is None or donors is None:
+            raise ValueError(
+                "differential crossover requires population context (best and donors)"
+            )
+        f = params["f"]
+        return (
+            _differential_offspring(best, donors, f, rng),
+            _differential_offspring(best, donors, f, rng),
         )
     raise ValueError(f"unsupported crossover kind {kind!r}")
 
@@ -349,6 +385,49 @@ def _mutate_genes(
     else:
         raise ValueError(f"unsupported mutation kind {kind!r}")
     return np.clip(genes, lo, hi)
+
+
+def _genome_key(genome: np.ndarray, tolerance: float | None) -> tuple:
+    """Collision key for one genome under the duplicate-repair mode.
+
+    ``tolerance=None`` is exact mode: keys collide only on identical float64
+    bit patterns. A positive tolerance quantizes genes to a grid of that
+    width, so near-equal genomes collide.
+    """
+    if tolerance is None:
+        return (genome.tobytes(),)
+    return tuple(np.round(np.asarray(genome) / tolerance))
+
+
+def _repair_duplicate_offspring(
+    population: list[np.ndarray],
+    elitism: int,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    rng: np.random.Generator,
+    tolerance: float | None,
+) -> None:
+    """Replace duplicate offspring with fresh random genomes, in place.
+
+    Mirrors the Rust engine's ``duplicate_repair``: the collision domain is
+    the entire next population (elite prefix plus previously placed
+    offspring), and replacement happens before evaluation, so the repair
+    never costs a fitness evaluation. Offspring keep their ``None`` fitness
+    slot and are evaluated exactly once, after repair.
+    """
+    seen: set[tuple] = set()
+    for i, genome in enumerate(population):
+        key = _genome_key(genome, tolerance)
+        if i >= elitism and key in seen:
+            # Cap attempts: a degenerate domain (bounds narrower than the
+            # tolerance grid) can never produce a fresh key.
+            for _ in range(64):
+                fresh = rng.uniform(lower, upper)
+                key = _genome_key(fresh, tolerance)
+                if key not in seen:
+                    population[i] = fresh
+                    break
+        seen.add(key)
 
 
 def _validate_selection(selection: tuple[str, dict] | None, population: int) -> None:
@@ -709,6 +788,7 @@ class ParallelGA:
         initial_population: object | None = None,
         restart_on_stagnation: int | None = None,
         random_immigrants: int | None = None,
+        duplicate_repair: float | str | None = None,
         capture_population: bool = False,
         reuse_pool: bool = False,
     ):
@@ -730,18 +810,25 @@ class ParallelGA:
         self.crossover_rate = crossover_rate
         self.elitism = elitism
         self.tournament_size = tournament_size
-        self.lower_bounds = (
-            lower_bounds if lower_bounds is not None else [-10.0] * genome_length
-        )
-        self.upper_bounds = (
-            upper_bounds if upper_bounds is not None else [10.0] * genome_length
-        )
+        self.lower_bounds = lower_bounds if lower_bounds is not None else [-10.0] * genome_length
+        self.upper_bounds = upper_bounds if upper_bounds is not None else [10.0] * genome_length
         self.seed = seed
         self.chunk_size = chunk_size or max(1, population_size // (self.n_workers * 2))
         self.early_stopping = early_stopping
         self.mutation_rate_end = mutation_rate_end
         self.restart_on_stagnation = restart_on_stagnation
         self.random_immigrants = random_immigrants
+        # "exact" repairs on identical float64 bit patterns (tolerance None);
+        # a float repairs on genes quantized to that grid width.
+        self.duplicate_repair = duplicate_repair
+        self._repair_enabled = duplicate_repair is not None and duplicate_repair != "off"
+        self._repair_tolerance: float | None = (
+            None
+            if duplicate_repair == "exact"
+            else float(duplicate_repair)
+            if self._repair_enabled
+            else None
+        )
         self.reuse_pool = bool(reuse_pool)
         self._selection_op = _resolve_operator(
             selection_method, "selection_method", _SELECTION_KINDS
@@ -768,6 +855,7 @@ class ParallelGA:
             early_stopping=early_stopping,
             restart_on_stagnation=restart_on_stagnation,
             random_immigrants=random_immigrants,
+            duplicate_repair=duplicate_repair,
         )
         _validate_selection(self._selection_op, population_size)
         self._initial_population = (
@@ -798,9 +886,7 @@ class ParallelGA:
         for i in indices:
             population[i] = rng.uniform(lower, upper)
             new_fitness[i] = None
-        return population, self._evaluate_parallel(
-            population, pool, existing_fitness=new_fitness
-        )
+        return population, self._evaluate_parallel(population, pool, existing_fitness=new_fitness)
 
     def _create_random_population(self, rng: np.random.Generator) -> list[np.ndarray]:
         """Create initial random population."""
@@ -825,9 +911,7 @@ class ParallelGA:
         """
         if existing_fitness is not None:
             # Only evaluate individuals without fitness (offspring)
-            indices_to_eval = [
-                i for i, f in enumerate(existing_fitness) if f is None
-            ]
+            indices_to_eval = [i for i, f in enumerate(existing_fitness) if f is None]
             if not indices_to_eval:
                 return existing_fitness  # All have fitness already
 
@@ -874,12 +958,14 @@ class ParallelGA:
         parent1: np.ndarray,
         parent2: np.ndarray,
         rng: np.random.Generator,
+        best: np.ndarray | None = None,
+        donors: list[np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Cross two parents with the configured operator (BLX-alpha by default)."""
         if rng.random() > self.crossover_rate:
             return parent1.copy(), parent2.copy()
 
-        child1, child2 = _recombine(*self._crossover_op, parent1, parent2, rng)
+        child1, child2 = _recombine(*self._crossover_op, parent1, parent2, rng, best, donors)
 
         child1 = np.clip(child1, self.lower_bounds, self.upper_bounds)
         child2 = np.clip(child2, self.lower_bounds, self.upper_bounds)
@@ -939,10 +1025,7 @@ class ParallelGA:
                 # 0 goes straight to them.
                 fitness = self._evaluate_parallel(population, pool)
             else:
-                fitness = [
-                    _check_fitness_value(self.fitness_fn(genome))
-                    for genome in population
-                ]
+                fitness = [_check_fitness_value(self.fitness_fn(genome)) for genome in population]
 
             # Track best
             for i, f in enumerate(fitness):
@@ -965,9 +1048,7 @@ class ParallelGA:
                     fitness_arr = np.array(fitness)
                     # argpartition gives indices such that the top-k are in
                     # the first k positions (unordered among themselves)
-                    elite_indices = np.argpartition(
-                        -fitness_arr, self.elitism
-                    )[: self.elitism]
+                    elite_indices = np.argpartition(-fitness_arr, self.elitism)[: self.elitism]
                 else:
                     elite_indices = list(range(self.elitism))
 
@@ -986,11 +1067,7 @@ class ParallelGA:
                     self._mutation_op, population, self.lower_bounds, self.upper_bounds
                 )
                 picks = (
-                    iter(
-                        _select_indices(
-                            *self._selection_op, fitness, needed + needed % 2, rng
-                        )
-                    )
+                    iter(_select_indices(*self._selection_op, fitness, needed + needed % 2, rng))
                     if self._selection_op is not None
                     else None
                 )
@@ -1002,7 +1079,13 @@ class ParallelGA:
                         parent1 = population[next(picks)].copy()
                         parent2 = population[next(picks)].copy()
 
-                    child1, child2 = self._crossover(parent1, parent2, rng)
+                    child1, child2 = self._crossover(
+                        parent1,
+                        parent2,
+                        rng,
+                        best=population[int(np.argmax(fitness))],
+                        donors=population,
+                    )
 
                     child1 = self._mutate(child1, rng, mutation_rate, effective_mutation_op)
                     child2 = self._mutate(child2, rng, mutation_rate, effective_mutation_op)
@@ -1013,12 +1096,23 @@ class ParallelGA:
                         new_population.append(child2)
                         new_fitness.append(None)
 
+                # Duplicate repair (opt-in): swap collisions for fresh random
+                # genomes before evaluation, so the repair costs zero fitness
+                # evaluations. NumPy parity of the Rust engine's step.
+                if self._repair_enabled:
+                    _repair_duplicate_offspring(
+                        new_population,
+                        self.elitism,
+                        np.array(self.lower_bounds),
+                        np.array(self.upper_bounds),
+                        rng,
+                        self._repair_tolerance,
+                    )
+
                 population = new_population
 
                 # Evaluate only offspring (elites keep their fitness)
-                fitness = self._evaluate_parallel(
-                    population, pool, existing_fitness=new_fitness
-                )
+                fitness = self._evaluate_parallel(population, pool, existing_fitness=new_fitness)
 
                 if self.random_immigrants:
                     order = np.argsort(-np.array(fitness), kind="stable")
@@ -1044,8 +1138,10 @@ class ParallelGA:
                     stagnation_count += 1
 
                 patience = self.restart_on_stagnation
-                if patience is not None and stagnation_count % patience == 0 and (
-                    stagnation_count >= patience
+                if (
+                    patience is not None
+                    and stagnation_count % patience == 0
+                    and (stagnation_count >= patience)
                 ):
                     order = np.argsort(-np.array(fitness), kind="stable")
                     population, fitness = self._replace_with_random(
@@ -1198,12 +1294,8 @@ class ParallelIslandModel:
         self.crossover_rate = crossover_rate
         self.elitism = elitism
         self.tournament_size = tournament_size
-        self.lower_bounds = (
-            lower_bounds if lower_bounds is not None else [-10.0] * genome_length
-        )
-        self.upper_bounds = (
-            upper_bounds if upper_bounds is not None else [10.0] * genome_length
-        )
+        self.lower_bounds = lower_bounds if lower_bounds is not None else [-10.0] * genome_length
+        self.upper_bounds = upper_bounds if upper_bounds is not None else [10.0] * genome_length
         self.seed = seed
         self.early_stopping = early_stopping
         self.mutation_rate_end = mutation_rate_end
@@ -1265,9 +1357,7 @@ class ParallelIslandModel:
                 from 1). Returning a truthy value stops the run.
         """
         rng = np.random.default_rng(self.seed)
-        migration_rng = np.random.default_rng(
-            None if self.seed is None else [self.seed, 1]
-        )
+        migration_rng = np.random.default_rng(None if self.seed is None else [self.seed, 1])
 
         # Initialize islands (each is a list of individuals)
         islands = []
@@ -1313,8 +1403,7 @@ class ParallelIslandModel:
                     all_fitness_values.extend(future.result())
             else:
                 all_fitness_values = [
-                    _check_fitness_value(self.fitness_fn(genome))
-                    for genome in all_individuals
+                    _check_fitness_value(self.fitness_fn(genome)) for genome in all_individuals
                 ]
 
             offset = 0
@@ -1350,9 +1439,7 @@ class ParallelIslandModel:
                     # Partial sort: only need top-k elites
                     if self.elitism > 0 and self.elitism < len(fitness):
                         fitness_arr = np.array(fitness)
-                        elite_indices = np.argpartition(
-                            -fitness_arr, self.elitism
-                        )[: self.elitism]
+                        elite_indices = np.argpartition(-fitness_arr, self.elitism)[: self.elitism]
                     else:
                         elite_indices = list(range(self.elitism))
 
@@ -1372,9 +1459,7 @@ class ParallelIslandModel:
                     )
                     picks = (
                         iter(
-                            _select_indices(
-                                *self._selection_op, fitness, needed + needed % 2, rng
-                            )
+                            _select_indices(*self._selection_op, fitness, needed + needed % 2, rng)
                         )
                         if self._selection_op is not None
                         else None
@@ -1399,7 +1484,12 @@ class ParallelIslandModel:
 
                         if rng.random() < self.crossover_rate:
                             child1, child2 = _recombine(
-                                *self._crossover_op, parent1, parent2, rng
+                                *self._crossover_op,
+                                parent1,
+                                parent2,
+                                rng,
+                                best=island[int(np.argmax(fitness))],
+                                donors=island,
                             )
                             child1 = np.clip(child1, self.lower_bounds, self.upper_bounds)
                             child2 = np.clip(child2, self.lower_bounds, self.upper_bounds)
@@ -1408,12 +1498,20 @@ class ParallelIslandModel:
                             child2 = parent2.copy()
 
                         child1 = _mutate_genes(
-                            *effective_mutation_op, child1, mutation_rate,
-                            self.lower_bounds, self.upper_bounds, rng,
+                            *effective_mutation_op,
+                            child1,
+                            mutation_rate,
+                            self.lower_bounds,
+                            self.upper_bounds,
+                            rng,
                         )
                         child2 = _mutate_genes(
-                            *effective_mutation_op, child2, mutation_rate,
-                            self.lower_bounds, self.upper_bounds, rng,
+                            *effective_mutation_op,
+                            child2,
+                            mutation_rate,
+                            self.lower_bounds,
+                            self.upper_bounds,
+                            rng,
                         )
 
                         new_island.append(child1)
@@ -1431,9 +1529,7 @@ class ParallelIslandModel:
                     all_individuals.extend(island)
 
                 # Only evaluate individuals without fitness (offspring)
-                indices_to_eval = [
-                    i for i, f in enumerate(all_new_fitness) if f is None
-                ]
+                indices_to_eval = [i for i, f in enumerate(all_new_fitness) if f is None]
                 if indices_to_eval:
                     genomes_to_eval = [all_individuals[i] for i in indices_to_eval]
                     chunk_size = max(1, len(genomes_to_eval) // (self.n_workers * 2))
@@ -1464,9 +1560,9 @@ class ParallelIslandModel:
                         fitness_arr = np.array(island_fitness[i])
                         mc = min(self.migration_count, len(fitness_arr))
                         if mc < len(fitness_arr):
-                            best_indices = np.argpartition(-fitness_arr, mc)[: mc]
+                            best_indices = np.argpartition(-fitness_arr, mc)[:mc]
                         else:
-                            best_indices = np.argsort(-fitness_arr)[: mc]
+                            best_indices = np.argsort(-fitness_arr)[:mc]
                         migrants.append(
                             [(islands[i][j].copy(), island_fitness[i][j]) for j in best_indices]
                         )
@@ -1503,10 +1599,7 @@ class ParallelIslandModel:
                 ):
                     break
 
-                if (
-                    self.early_stopping is not None
-                    and stagnation_count >= self.early_stopping
-                ):
+                if self.early_stopping is not None and stagnation_count >= self.early_stopping:
                     break
 
         return ParallelGAResult(
