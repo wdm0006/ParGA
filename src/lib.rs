@@ -56,6 +56,7 @@ pub mod python;
 
 use rand::rngs::StdRng;
 use rand::Rng;
+use std::collections::HashSet;
 
 use operators::mutation::resolve_spread_mutation;
 
@@ -69,6 +70,40 @@ pub use operators::{
     selection::{Selection, SelectionOperator},
 };
 pub use population::{Individual, Population, PopulationConfig};
+
+/// Offspring duplicate repair mode (opt-in).
+///
+/// Mirrors pymoo's `eliminate_duplicates=True`: after crossover/mutation and
+/// before evaluation, offspring whose quantized genome matches an existing
+/// member of the next population are replaced with a fresh in-bounds random
+/// genome. Replacement happens before any fitness evaluation, so the repair
+/// never costs extra fitness evaluations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DuplicateRepair {
+    /// No repair (default; byte-identical to pre-repair behavior).
+    Off,
+    /// Collide on exact gene equality (bit-level f64 identity).
+    Exact,
+    /// Collide on genes quantized to a grid of this width.
+    Tolerance(f64),
+}
+
+impl DuplicateRepair {
+    fn enabled(&self) -> bool {
+        !matches!(self, DuplicateRepair::Off)
+    }
+
+    /// Quantizes one gene to its collision key component.
+    #[allow(clippy::cast_possible_wrap)] // bit-pattern reinterpretation: a bijection on f64
+    fn gene_key(&self, gene: f64) -> i64 {
+        match self {
+            DuplicateRepair::Off => 0,
+            // Bit pattern reinterpretation keeps distinct f64s distinct.
+            DuplicateRepair::Exact => gene.to_bits() as i64,
+            DuplicateRepair::Tolerance(t) => (gene / t).round() as i64,
+        }
+    }
+}
 
 /// Configuration for the genetic algorithm.
 #[derive(Debug, Clone, derive_builder::Builder)]
@@ -143,6 +178,13 @@ pub struct GaConfig {
     /// Provides continuous diversity injection. None means no immigrants (default).
     #[builder(default = "None", setter(strip_option))]
     pub random_immigrants: Option<usize>,
+
+    /// Replace duplicate offspring with fresh in-bounds random genomes after
+    /// crossover/mutation and before evaluation (pymoo-style diversity
+    /// injection). [`DuplicateRepair::Off`] is the default and leaves behavior
+    /// byte-identical to a build without this option.
+    #[builder(default = "DuplicateRepair::Off")]
+    pub duplicate_repair: DuplicateRepair,
 }
 
 impl GaConfig {
@@ -196,6 +238,13 @@ impl GaConfig {
             return Err(Error::Config(
                 "random_immigrants must not exceed population_size".into(),
             ));
+        }
+        if let DuplicateRepair::Tolerance(t) = self.duplicate_repair {
+            if !t.is_finite() || t <= 0.0 {
+                return Err(Error::Config(
+                    "duplicate_repair tolerance must be finite and greater than zero".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -518,6 +567,19 @@ where
             }
         }
 
+        // Duplicate repair: swap collisions for fresh random genomes before
+        // any evaluation, so the repair costs zero fitness evaluations.
+        if self.config.duplicate_repair.enabled() {
+            Self::repair_duplicate_offspring(
+                &mut new_individuals,
+                self.config.elitism,
+                self.config.duplicate_repair,
+                &mut self.rng,
+                lower,
+                upper,
+            );
+        }
+
         self.population = Population::from_individuals(new_individuals);
         self.evaluate_population();
 
@@ -558,6 +620,65 @@ where
         }
 
         self.generation += 1;
+    }
+
+    /// Replace duplicate offspring with fresh in-bounds random genomes.
+    ///
+    /// Collision domain is the entire next population: the carried-over elite
+    /// prefix plus every previously placed offspring. Runs before evaluation,
+    /// so replaced individuals are unevaluated and cost no fitness calls.
+    fn repair_duplicate_offspring(
+        individuals: &mut [Individual<G>],
+        elitism: usize,
+        mode: DuplicateRepair,
+        rng: &mut StdRng,
+        lower: &[f64],
+        upper: &[f64],
+    ) {
+        let mut seen: HashSet<Vec<i64>> = HashSet::with_capacity(individuals.len());
+        if !mode.enabled() {
+            return;
+        }
+        for (index, ind) in individuals.iter().enumerate() {
+            if index >= elitism {
+                break;
+            }
+            seen.insert(
+                ind.genome
+                    .as_f64_vec()
+                    .iter()
+                    .map(|g| mode.gene_key(*g))
+                    .collect(),
+            );
+        }
+        let length = individuals.first().map_or(0, |ind| ind.genome.len());
+        for ind in individuals.iter_mut().skip(elitism) {
+            let mut key: Vec<i64> = ind
+                .genome
+                .as_f64_vec()
+                .iter()
+                .map(|g| mode.gene_key(*g))
+                .collect();
+            if seen.contains(&key) {
+                // A fresh draw escaping the seen-set is a measure-zero
+                // miss except on degenerate domains (bounds narrower than
+                // the tolerance grid); cap the attempts and accept the
+                // last draw so the step can never hang.
+                for _ in 0..64 {
+                    let fresh = G::random(rng, length, lower, upper);
+                    key = fresh
+                        .as_f64_vec()
+                        .iter()
+                        .map(|g| mode.gene_key(*g))
+                        .collect();
+                    if !seen.contains(&key) {
+                        *ind = Individual::new(fresh);
+                        break;
+                    }
+                }
+            }
+            seen.insert(key);
+        }
     }
 
     /// Apply local search (hill climbing) to the best individual.
@@ -706,6 +827,199 @@ fn statistical_variance<I: Iterator<Item = f64>>(iter: I) -> f64 {
     values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / values.len() as f64
 }
 
+#[cfg(test)]
+mod duplicate_repair_tests {
+    use super::*;
+    use crate::rng::create_rng;
+
+    fn individual(genes: Vec<f64>) -> Individual<RealGenome> {
+        Individual::new(RealGenome::new(genes))
+    }
+
+    fn repair(
+        individuals: &mut [Individual<RealGenome>],
+        elitism: usize,
+        mode: DuplicateRepair,
+        seed: u64,
+    ) {
+        let mut rng = create_rng(Some(seed));
+        let lower = vec![-5.0; 2];
+        let upper = vec![5.0; 2];
+        GeneticAlgorithm::<RealGenome, fitness::benchmarks::Sphere>::repair_duplicate_offspring(
+            individuals,
+            elitism,
+            mode,
+            &mut rng,
+            &lower,
+            &upper,
+        );
+    }
+
+    #[test]
+    fn repair_only_replaces_duplicates() {
+        let mut individuals = vec![
+            individual(vec![1.0, 1.0]), // elite
+            individual(vec![2.0, 2.0]), // distinct offspring
+            individual(vec![1.0, 1.0]), // duplicate of the elite
+        ];
+        let before = individuals[1].genome.as_f64_vec();
+        repair(&mut individuals, 1, DuplicateRepair::Exact, 42);
+        assert_eq!(individuals[0].genome.as_f64_vec(), vec![1.0, 1.0]);
+        assert_eq!(individuals[1].genome.as_f64_vec(), before);
+        assert_ne!(individuals[2].genome.as_f64_vec(), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn replaced_genomes_are_in_bounds_and_distinct() {
+        let mut individuals: Vec<_> = (0..8).map(|_| individual(vec![0.0, 0.0])).collect();
+        repair(&mut individuals, 1, DuplicateRepair::Exact, 7);
+        let mut seen: Vec<Vec<f64>> = Vec::new();
+        for (index, ind) in individuals.iter().enumerate() {
+            let genes = ind.genome.as_f64_vec();
+            assert_eq!(genes.len(), 2);
+            for gene in genes.clone() {
+                assert!(
+                    (-5.0..=5.0).contains(&gene),
+                    "gene {gene} out of bounds at index {index}"
+                );
+            }
+            if index > 0 {
+                assert!(
+                    !seen.contains(&genes),
+                    "duplicate survived repair at {index}"
+                );
+                seen.push(genes);
+            }
+        }
+        // The elite is untouched.
+        assert_eq!(individuals[0].genome.as_f64_vec(), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn tolerance_mode_collides_near_values() {
+        let mut individuals = vec![
+            individual(vec![1.0, 1.0]),
+            individual(vec![1.0 + 1e-9, 1.0]), // inside the 1e-6 grid cell
+        ];
+        repair(&mut individuals, 1, DuplicateRepair::Tolerance(1e-6), 42);
+        assert_ne!(individuals[1].genome.as_f64_vec(), vec![1.0 + 1e-9, 1.0]);
+    }
+
+    #[test]
+    fn off_mode_is_a_noop() {
+        let mut individuals = vec![
+            individual(vec![1.0, 1.0]),
+            individual(vec![1.0, 1.0]), // duplicate, but repair is off
+        ];
+        let snapshot: Vec<_> = individuals
+            .iter()
+            .map(|ind| ind.genome.as_f64_vec())
+            .collect();
+        repair(&mut individuals, 0, DuplicateRepair::Off, 42);
+        let after: Vec<_> = individuals
+            .iter()
+            .map(|ind| ind.genome.as_f64_vec())
+            .collect();
+        assert_eq!(snapshot, after);
+    }
+
+    /// Counts fitness evaluations.
+    #[derive(Clone)]
+    struct CountingSphere {
+        evaluations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl fitness::FitnessFunction<RealGenome> for CountingSphere {
+        fn evaluate(&self, genome: &RealGenome) -> f64 {
+            self.evaluations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            genome.as_f64_vec().iter().map(|g| g * g).sum::<f64>()
+        }
+    }
+
+    #[test]
+    fn repair_costs_zero_extra_evaluations() {
+        // All-zero initial population with high elitism: every offspring is a
+        // duplicate of the elites, so the repair fires every generation.
+        let evaluations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = GaConfig::builder()
+            .population_size(10)
+            .genome_length(2)
+            .generations(5)
+            .elitism(9)
+            .mutation_rate(0.0)
+            .seed(11)
+            .duplicate_repair(DuplicateRepair::Exact)
+            .build()
+            .unwrap();
+        let mut ga: GeneticAlgorithm<RealGenome, _> = GeneticAlgorithm::new(
+            config,
+            CountingSphere {
+                evaluations: evaluations.clone(),
+            },
+        )
+        .unwrap();
+        let zeros = vec![RealGenome::new(vec![0.0, 0.0]); 10];
+        ga = ga.with_initial_population(zeros).unwrap();
+        ga.run();
+
+        // Initial 10 + one offspring per generation x 5 generations.
+        assert_eq!(
+            evaluations.load(std::sync::atomic::Ordering::SeqCst),
+            15,
+            "duplicate repair must not cost extra fitness evaluations"
+        );
+    }
+
+    #[test]
+    fn off_is_the_default_and_matches_explicit_off() {
+        let build = || {
+            GaConfig::builder()
+                .population_size(10)
+                .genome_length(2)
+                .generations(5)
+                .seed(3)
+                .build()
+                .unwrap()
+        };
+        let default_run = {
+            let mut ga: GeneticAlgorithm<RealGenome, fitness::benchmarks::Sphere> =
+                GeneticAlgorithm::new(build(), fitness::benchmarks::Sphere).unwrap();
+            ga.run()
+        };
+        let explicit_off = {
+            let config = GaConfig::builder()
+                .population_size(10)
+                .genome_length(2)
+                .generations(5)
+                .seed(3)
+                .duplicate_repair(DuplicateRepair::Off)
+                .build()
+                .unwrap();
+            let mut ga: GeneticAlgorithm<RealGenome, fitness::benchmarks::Sphere> =
+                GeneticAlgorithm::new(config, fitness::benchmarks::Sphere).unwrap();
+            ga.run()
+        };
+        assert_eq!(default_run.fitness_history, explicit_off.fitness_history);
+        assert_eq!(
+            default_run.best_individual.genome.as_f64_vec(),
+            explicit_off.best_individual.genome.as_f64_vec()
+        );
+    }
+
+    #[test]
+    fn invalid_tolerance_is_rejected() {
+        for bad in [0.0, -1e-6, f64::NAN] {
+            let config = GaConfig::builder()
+                .genome_length(2)
+                .duplicate_repair(DuplicateRepair::Tolerance(bad))
+                .build()
+                .unwrap();
+            assert!(config.validate().is_err(), "{bad} must be rejected");
+        }
+    }
+}
+
 /// Prelude module for convenient imports.
 pub mod prelude {
     pub use crate::{
@@ -718,7 +1032,7 @@ pub mod prelude {
             selection::{Selection, SelectionOperator},
         },
         population::{Individual, Population, PopulationConfig},
-        Error, GaConfig, GaConfigBuilder, GaResult, GeneticAlgorithm, Result,
+        DuplicateRepair, Error, GaConfig, GaConfigBuilder, GaResult, GeneticAlgorithm, Result,
     };
 }
 

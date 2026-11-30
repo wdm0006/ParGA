@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from numbers import Real
 
 import numpy as np
 
@@ -20,6 +21,7 @@ def validate_ga_config(
     random_immigrants: int | None = None,
     early_stopping: int | None = None,
     restart_on_stagnation: int | None = None,
+    duplicate_repair: float | str | None = None,
 ) -> None:
     if population_size <= 0:
         raise ValueError("population size must be greater than zero")
@@ -39,6 +41,16 @@ def validate_ga_config(
         raise ValueError("restart_on_stagnation must be greater than zero")
     if random_immigrants is not None and not 0 <= random_immigrants <= population_size:
         raise ValueError("random_immigrants must be between 0 and population size")
+    if duplicate_repair is not None and duplicate_repair != "off":
+        if isinstance(duplicate_repair, str):
+            if duplicate_repair != "exact":
+                raise ValueError(
+                    "duplicate_repair must be None, 'off', 'exact', or a positive float"
+                )
+        elif not (isinstance(duplicate_repair, Real) and math.isfinite(duplicate_repair)):
+            raise ValueError("duplicate_repair must be None, 'off', 'exact', or a positive float")
+        elif duplicate_repair <= 0.0:
+            raise ValueError("duplicate_repair tolerance must be greater than zero")
     if len(lower_bounds) != genome_length:
         raise ValueError("lower_bounds length must match genome_length")
     if len(upper_bounds) != genome_length:
@@ -51,9 +63,7 @@ def validate_ga_config(
         if not finite:
             raise ValueError(f"bounds at index {index} must be finite")
         if lower > upper:
-            raise ValueError(
-                f"lower bound at index {index} must not exceed upper bound"
-            )
+            raise ValueError(f"lower bound at index {index} must not exceed upper bound")
 
 
 def validate_island_config(
@@ -70,9 +80,7 @@ def validate_island_config(
     if migration_interval <= 0:
         raise ValueError("migration_interval must be greater than zero")
     if migration_count <= 0 or migration_count > island_population:
-        raise ValueError(
-            "migration_count must be between 1 and island_population"
-        )
+        raise ValueError("migration_count must be between 1 and island_population")
 
 
 def _validate_rate(name: str, value: float) -> None:
