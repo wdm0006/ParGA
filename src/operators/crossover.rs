@@ -83,11 +83,16 @@ pub enum CrossoverOperator<G: Genome> {
 
 impl<G: Genome> Default for CrossoverOperator<G> {
     fn default() -> Self {
-        // SBX is the refinement-capable default for real-valued genomes: its
-        // effective step size shrinks as the population converges, unlike
-        // segment-swap crossovers whose offspring are bounded by parental
-        // alleles. Binary/permutation defaults are unchanged.
-        Self::Real(RealCrossover::SimulatedBinary(20.0))
+        // BLX-alpha is the refinement-capable default for real-valued genomes:
+        // blending contracts with the population while the alpha-hull retains
+        // exploration breadth, unlike segment-swap crossovers whose offspring
+        // are bounded by parental alleles. The operator sweep
+        // (benchmarks/results/sweep.csv, 2026-11-30) measured BLX-0.5 +
+        // polynomial mutation as the most robust configuration across
+        // sphere/rastrigin/rosenbrock/ackley at 10-D and 30-D; SBX eta=20
+        // showed constraint-boundary stalls under spread-scaled mutation.
+        // Binary/permutation defaults are unchanged.
+        Self::Real(RealCrossover::Blend(0.5))
     }
 }
 
@@ -777,15 +782,15 @@ mod tests {
     }
 
     #[test]
-    // The eta is set from a literal in the default, so exact comparison is safe.
+    // The alpha is set from a literal in the default, so exact comparison is safe.
     #[allow(clippy::float_cmp)]
-    fn test_default_real_crossover_is_simulated_binary() {
-        let CrossoverOperator::Real(RealCrossover::SimulatedBinary(eta)) =
+    fn test_default_real_crossover_is_blend() {
+        let CrossoverOperator::Real(RealCrossover::Blend(alpha)) =
             CrossoverOperator::<RealGenome>::default()
         else {
-            panic!("default real crossover is not SBX")
+            panic!("default real crossover is not BLX")
         };
-        assert_eq!(eta, 20.0);
+        assert_eq!(alpha, 0.5);
     }
 
     #[test]
