@@ -22,11 +22,14 @@ Example:
 
 from __future__ import annotations
 
+import importlib.machinery
 import math
 import multiprocessing as mp
 import sys
+import threading
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from typing import Callable
 
 # Use cloudpickle for better function serialization (handles lambdas, closures)
@@ -324,16 +327,75 @@ def _validate_selection(selection: tuple[str, dict] | None, population: int) -> 
         )
 
 
+def _can_pickle_by_reference(fitness_fn: Callable) -> bool:
+    """Whether ``fitness_fn`` can be pickled by reference for workers.
+
+    True when a fresh interpreter could import the function's top-level
+    module off ``sys.path`` and land on exactly the module this function
+    came from: spawned workers inherit the parent's ``sys.path`` and
+    working directory, so that predicts worker importability. The check
+    deliberately bypasses import-system caches (``sys.modules``): pytest's
+    importlib mode, notebooks, and dynamic module tricks can make a
+    module resolvable in *this* interpreter that no worker could import.
+    Everything that fails the check — ``__main__``, scripts, notebooks,
+    test suites whose package is not on ``sys.path`` — falls back to
+    by-value serialization.
+    """
+    module_name = getattr(fitness_fn, "__module__", None)
+    if not module_name or module_name == "__main__":
+        return False
+    module = sys.modules.get(module_name)
+    module_file = getattr(module, "__file__", None)
+    if module is None or not module_file:
+        return False
+    module_file = Path(module_file).resolve()
+    if module_file.name == "__init__.py":
+        # The function lives in a package __init__: the import root is the
+        # package's parent directory.
+        top_pkg_dir = module_file.parent
+        top_name = top_pkg_dir.name
+        top_dir = top_pkg_dir.parent
+        expected = top_pkg_dir / "__init__.py"
+    else:
+        parts = module_name.split(".")
+        top_name = parts[0]
+        # Walk from the module file up to the top-level package root: for
+        # ``pkg.sub.mod`` at <root>/pkg/sub/mod.py, ``import pkg`` needs
+        # <root> on ``sys.path``.
+        top_dir = module_file.parent
+        for _ in parts[1:]:
+            top_dir = top_dir.parent
+        top_pkg_dir = top_dir / top_name
+        expected = (
+            top_pkg_dir / "__init__.py"
+            if len(parts) > 1
+            else top_pkg_dir.parent / (top_pkg_dir.name + ".py")
+        )
+    try:
+        # PathFinder scans ``sys.path`` directly, without consulting
+        # ``sys.modules`` — exactly what a spawned worker will do.
+        spec = importlib.machinery.PathFinder.find_spec(top_name)
+    except (ImportError, ValueError):
+        return False
+    if spec is None or not spec.origin:
+        return False
+    # Guard against shadowing: the module the workers will import must be
+    # the one this function actually came from.
+    return Path(spec.origin).resolve() == expected.resolve()
+
+
 def _dumps_fitness_fn(fitness_fn: Callable) -> bytes:
     """Serialize a fitness function for use in worker processes.
 
-    Functions defined at module level are pickled *by reference* by default,
-    which requires the defining module to be importable on the worker's
-    ``sys.path``. That fails for fitness functions defined in test suites,
-    scripts, or notebooks (e.g. a ``tests`` package or ``__main__``) that are
-    not installed. To make workers robust regardless of where the function
-    lives, force cloudpickle to serialize its defining module *by value*.
+    Functions from importable modules pickle *by reference*, so workers
+    import the (small) defining module instead of deserializing it by
+    value — that keeps worker warmup cheap. Everything else (functions
+    defined in test suites, scripts, or notebooks) is serialized by value
+    via cloudpickle, which requires registering the defining module so the
+    workers get its code too.
     """
+    if _can_pickle_by_reference(fitness_fn):
+        return cloudpickle.dumps(fitness_fn)
     module_name = getattr(fitness_fn, "__module__", None)
     module = sys.modules.get(module_name) if module_name else None
     # ``__main__`` is already pickled by value by cloudpickle. Only real
@@ -383,6 +445,160 @@ def _evaluate_batch_worker(genomes: list) -> list[float]:
     return [_check_fitness_value(_worker_fitness_fn(genome)) for genome in genomes]
 
 
+def _warmup_task() -> None:
+    """No-op first task that forces a worker process to spawn and initialize."""
+    return None
+
+
+class _LazyPool:
+    """Process pool whose workers boot in the background.
+
+    The underlying :class:`ProcessPoolExecutor` is constructed on a helper
+    thread as soon as :meth:`start` is called, so the fixed cost of spawn
+    startup (fresh interpreters, numpy import, fitness deserialization)
+    overlaps with generation 0, which the caller evaluates in-process. No
+    executor exists before ``start``, and each run creates exactly one.
+
+    ``owned=False`` marks a pool shared by the module-level warm cache: it
+    survives the end of a run so a later run with the same worker count
+    reuses the already-booted workers. Once booted, pool semantics are
+    identical to a plain executor: same initializer contract, batches
+    submitted via :meth:`submit`.
+    """
+
+    def __init__(self, *, n_workers: int, fitness_fn_bytes: bytes, owned: bool = True):
+        self._n_workers = n_workers
+        self._fitness_fn_bytes = fitness_fn_bytes
+        self._owned = owned
+        self._lock = threading.Lock()
+        self._booted = threading.Event()
+        self._started = False
+        self._shutdown_requested = False
+        self._executor: ProcessPoolExecutor | None = None
+        self._boot_error: BaseException | None = None
+
+    def start(self) -> None:
+        """Begin booting the pool on a helper thread (idempotent)."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._boot, name="parga-pool-boot", daemon=True).start()
+
+    def _boot(self) -> None:
+        try:
+            executor = ProcessPoolExecutor(
+                max_workers=self._n_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_worker_init,
+                initargs=(self._fitness_fn_bytes,),
+            )
+            with self._lock:
+                if self._shutdown_requested:
+                    executor.shutdown(wait=False)
+                    return
+                # One no-op per worker forces every process to spawn and run
+                # its initializer now, while generation 0 is still evaluating
+                # in-process, instead of serially at the first real batch.
+                warmups = [executor.submit(_warmup_task) for _ in range(self._n_workers)]
+                try:
+                    for future in warmups:
+                        future.result()
+                except BaseException as exc:
+                    self._boot_error = exc
+                    executor.shutdown(wait=False)
+                else:
+                    self._executor = executor
+        except BaseException as exc:
+            self._boot_error = exc
+        finally:
+            self._booted.set()
+
+    @property
+    def ready(self) -> bool:
+        """Whether the pool is already booted (warm reuse, no boot wait)."""
+        return self._executor is not None and self._booted.is_set()
+
+    def submit(self, fn, /, *args, **kwargs):
+        """Submit a task, waiting for the background boot if it is running."""
+        self._booted.wait()
+        if self._boot_error is not None:
+            raise self._boot_error
+        executor = self._executor
+        if executor is None:
+            raise RuntimeError("worker pool was shut down before the first submission")
+        return executor.submit(fn, *args, **kwargs)
+
+    def shutdown(self, wait: bool = True, force: bool = False) -> None:
+        """Shut the pool down, unless it is a shared warm pool.
+
+        Warm pools (``owned=False``) survive the end of a run so a later run
+        with the same worker count can reuse them; ``force=True`` overrides
+        this when the registry replaces a stale pool or cleans up.
+        """
+        if not self._owned and not force:
+            return
+        with self._lock:
+            self._shutdown_requested = True
+        self._booted.wait()
+        with self._lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=wait)
+
+    def __enter__(self) -> _LazyPool:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.shutdown()
+
+
+#: Warm pools kept alive across runs (``reuse_pool=True``), keyed by the
+#: worker count they were created with.
+_warm_pools: dict[int, _LazyPool] = {}
+#: The fitness function baked into each warm pool's workers (identity check).
+_warm_pool_fns: dict[int, Callable] = {}
+_warm_pool_lock = threading.Lock()
+
+
+def _acquire_pool(fitness_fn: Callable, n_workers: int, reuse_pool: bool) -> _LazyPool:
+    """Return a lazy pool for one run, booting its workers in the background."""
+    if reuse_pool:
+        with _warm_pool_lock:
+            cached = _warm_pools.get(n_workers)
+            if cached is not None and _warm_pool_fns.get(n_workers) is fitness_fn:
+                # Workers already hold this exact function; reuse them as-is.
+                return cached
+            if cached is not None:
+                # A different function is baked into the cached workers (the
+                # initializer runs once per process and cannot be re-run);
+                # boot a fresh pool rather than evaluate the stale one.
+                cached.shutdown(force=True)
+            pool = _LazyPool(
+                n_workers=n_workers,
+                fitness_fn_bytes=_dumps_fitness_fn(fitness_fn),
+                owned=False,
+            )
+            pool.start()
+            _warm_pools[n_workers] = pool
+            _warm_pool_fns[n_workers] = fitness_fn
+            return pool
+    pool = _LazyPool(
+        n_workers=n_workers, fitness_fn_bytes=_dumps_fitness_fn(fitness_fn), owned=True
+    )
+    pool.start()
+    return pool
+
+
+def _shutdown_warm_pools() -> None:
+    """Shut down and forget every warm pool (cleanup and test isolation)."""
+    with _warm_pool_lock:
+        for pool in _warm_pools.values():
+            pool.shutdown(force=True)
+        _warm_pools.clear()
+        _warm_pool_fns.clear()
+
+
 class ParallelGA:
     """Genetic Algorithm with parallel fitness evaluation using process pools.
 
@@ -428,6 +644,11 @@ class ParallelGA:
             When set, ``early_stopping`` is ignored (as in the Rust engine).
         random_immigrants: Replace this many of the worst individuals with
             fresh random ones every generation. 0 is a no-op.
+        reuse_pool: Keep the worker pool alive after ``run()`` in a
+            module-level cache keyed by worker count, so a later run with
+            the same worker count and the same fitness function reuses the
+            already-booted workers instead of paying spawn startup again.
+            Off by default: each run then boots and tears down its own pool.
     """
 
     def __init__(
@@ -454,6 +675,7 @@ class ParallelGA:
         restart_on_stagnation: int | None = None,
         random_immigrants: int | None = None,
         capture_population: bool = False,
+        reuse_pool: bool = False,
     ):
         self.capture_population = bool(capture_population)
         warnings.warn(
@@ -485,6 +707,7 @@ class ParallelGA:
         self.mutation_rate_end = mutation_rate_end
         self.restart_on_stagnation = restart_on_stagnation
         self.random_immigrants = random_immigrants
+        self.reuse_pool = bool(reuse_pool)
         self._selection_op = _resolve_operator(
             selection_method, "selection_method", _SELECTION_KINDS
         )
@@ -529,7 +752,7 @@ class ParallelGA:
         population: list[np.ndarray],
         fitness: list[float],
         indices: np.ndarray,
-        executor: ProcessPoolExecutor,
+        pool: _LazyPool,
         rng: np.random.Generator,
     ) -> tuple[list[np.ndarray], list[float]]:
         """Replace ``indices`` with fresh random genomes and evaluate them."""
@@ -541,7 +764,7 @@ class ParallelGA:
             population[i] = rng.uniform(lower, upper)
             new_fitness[i] = None
         return population, self._evaluate_parallel(
-            population, executor, existing_fitness=new_fitness
+            population, pool, existing_fitness=new_fitness
         )
 
     def _create_random_population(self, rng: np.random.Generator) -> list[np.ndarray]:
@@ -553,14 +776,14 @@ class ParallelGA:
     def _evaluate_parallel(
         self,
         population: list[np.ndarray],
-        executor: ProcessPoolExecutor,
+        pool: _LazyPool,
         existing_fitness: list[float | None] | None = None,
     ) -> list[float]:
         """Evaluate fitness for individuals in parallel.
 
         Args:
             population: List of genomes to evaluate.
-            executor: Process pool executor with pre-initialized workers.
+            pool: Lazy worker pool with pre-initialized workers.
             existing_fitness: Optional list parallel to population. Entries
                 that are not None are carried forward (e.g. elites); only
                 None entries are sent to workers for evaluation.
@@ -584,7 +807,7 @@ class ParallelGA:
             batches.append(genomes_to_eval[i : i + self.chunk_size])
 
         # Submit batches to workers
-        futures = [executor.submit(_evaluate_batch_worker, batch) for batch in batches]
+        futures = [pool.submit(_evaluate_batch_worker, batch) for batch in batches]
 
         # Collect results
         evaluated_fitness = []
@@ -670,20 +893,21 @@ class ParallelGA:
         best_individual = None
         best_fitness = float("-inf")
 
-        # Serialize fitness function once for the entire run
-        fitness_fn_bytes = _dumps_fitness_fn(self.fitness_fn)
+        # Acquire the worker pool: booting in the background while generation
+        # 0 evaluates in-process. No executor is constructed before this.
+        pool = _acquire_pool(self.fitness_fn, self.n_workers, self.reuse_pool)
+        self._pool = pool
 
-        # Use spawn to ensure clean worker processes
-        ctx = mp.get_context("spawn")
-
-        with ProcessPoolExecutor(
-            max_workers=self.n_workers,
-            mp_context=ctx,
-            initializer=_worker_init,
-            initargs=(fitness_fn_bytes,),
-        ) as executor:
-            # Evaluate initial population
-            fitness = self._evaluate_parallel(population, executor)
+        with pool:
+            if pool.ready:
+                # Warm-pool reuse: workers are already booted, so generation
+                # 0 goes straight to them.
+                fitness = self._evaluate_parallel(population, pool)
+            else:
+                fitness = [
+                    _check_fitness_value(self.fitness_fn(genome))
+                    for genome in population
+                ]
 
             # Track best
             for i, f in enumerate(fitness):
@@ -755,7 +979,7 @@ class ParallelGA:
 
                 # Evaluate only offspring (elites keep their fitness)
                 fitness = self._evaluate_parallel(
-                    population, executor, existing_fitness=new_fitness
+                    population, pool, existing_fitness=new_fitness
                 )
 
                 if self.random_immigrants:
@@ -764,7 +988,7 @@ class ParallelGA:
                         population,
                         fitness,
                         order[self.population_size - self.random_immigrants :],
-                        executor,
+                        pool,
                         rng,
                     )
 
@@ -787,7 +1011,7 @@ class ParallelGA:
                 ):
                     order = np.argsort(-np.array(fitness), kind="stable")
                     population, fitness = self._replace_with_random(
-                        population, fitness, order[self.elitism :], executor, rng
+                        population, fitness, order[self.elitism :], pool, rng
                     )
                     for i, f in enumerate(fitness):
                         if f > best_fitness:
@@ -880,6 +1104,11 @@ class ParallelIslandModel:
             binary crossover.
         mutation_method: Optional ``MutationMethod`` replacing polynomial
             mutation.
+        reuse_pool: Keep the worker pool alive after ``run()`` in a
+            module-level cache keyed by worker count, so a later run with
+            the same worker count and the same fitness function reuses the
+            already-booted workers instead of paying spawn startup again.
+            Off by default: each run then boots and tears down its own pool.
         **kwargs: Additional arguments passed to each island's GA.
     """
 
@@ -908,6 +1137,7 @@ class ParallelIslandModel:
         migration_topology: object | None = None,
         initial_population: object | None = None,
         capture_population: bool = False,
+        reuse_pool: bool = False,
     ):
         self.capture_population = bool(capture_population)
         warnings.warn(
@@ -939,6 +1169,7 @@ class ParallelIslandModel:
         self.seed = seed
         self.early_stopping = early_stopping
         self.mutation_rate_end = mutation_rate_end
+        self.reuse_pool = bool(reuse_pool)
         self._topology = _resolve_topology(migration_topology)
         self._selection_op = _resolve_operator(
             selection_method, "selection_method", _SELECTION_KINDS
@@ -1018,17 +1249,12 @@ class ParallelIslandModel:
         best_fitness = float("-inf")
         fitness_history = []
 
-        ctx = mp.get_context("spawn")
+        # Acquire the worker pool: booting in the background while the
+        # initial populations evaluate in-process.
+        pool = _acquire_pool(self.fitness_fn, self.n_workers, self.reuse_pool)
+        self._pool = pool
 
-        # Serialize fitness function once for the entire run
-        fitness_fn_bytes = _dumps_fitness_fn(self.fitness_fn)
-
-        with ProcessPoolExecutor(
-            max_workers=self.n_workers,
-            mp_context=ctx,
-            initializer=_worker_init,
-            initargs=(fitness_fn_bytes,),
-        ) as executor:
+        with pool:
             # Evaluate initial populations - batch all islands together
             all_individuals = []
             island_sizes = []
@@ -1036,15 +1262,22 @@ class ParallelIslandModel:
                 all_individuals.extend(island)
                 island_sizes.append(len(island))
 
-            batches = []
-            batch_size = max(1, len(all_individuals) // (self.n_workers * 2))
-            for i in range(0, len(all_individuals), batch_size):
-                batches.append(all_individuals[i : i + batch_size])
-
-            futures = [executor.submit(_evaluate_batch_worker, batch) for batch in batches]
-            all_fitness_values = []
-            for future in futures:
-                all_fitness_values.extend(future.result())
+            if pool.ready:
+                # Warm-pool reuse: workers are already booted, so the
+                # initial populations go straight to them.
+                batch_size = max(1, len(all_individuals) // (self.n_workers * 2))
+                futures = [
+                    pool.submit(_evaluate_batch_worker, all_individuals[i : i + batch_size])
+                    for i in range(0, len(all_individuals), batch_size)
+                ]
+                all_fitness_values = []
+                for future in futures:
+                    all_fitness_values.extend(future.result())
+            else:
+                all_fitness_values = [
+                    _check_fitness_value(self.fitness_fn(genome))
+                    for genome in all_individuals
+                ]
 
             offset = 0
             for i, size in enumerate(island_sizes):
@@ -1167,7 +1400,7 @@ class ParallelIslandModel:
                     for i in range(0, len(genomes_to_eval), chunk_size):
                         batches.append(genomes_to_eval[i : i + chunk_size])
 
-                    futures = [executor.submit(_evaluate_batch_worker, batch) for batch in batches]
+                    futures = [pool.submit(_evaluate_batch_worker, batch) for batch in batches]
                     evaluated = []
                     for future in futures:
                         evaluated.extend(future.result())
