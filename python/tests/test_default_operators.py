@@ -19,16 +19,17 @@ def _sphere(x: np.ndarray) -> float:
 
 
 def test_parallel_defaults_match_the_rust_defaults() -> None:
-    """The Rust engine's unset real-genome defaults are SBX(20) crossover and
-    polynomial(20) mutation; the parallel path must resolve unset operators
-    to the same kinds and parameters."""
-    sbx = CrossoverMethod.simulated_binary(20.0)
+    """The Rust engine's unset real-genome defaults are BLX-alpha(0.5) crossover
+    and polynomial(20) mutation (pinned by the 2026-11-30 operator sweep,
+    benchmarks/results/sweep.csv); the parallel path must resolve unset
+    operators to the same kinds and parameters."""
+    blend = CrossoverMethod.blend(0.5)
     poly = MutationMethod.polynomial(20.0)
-    assert (sbx.kind, dict(sbx.params)) == _DEFAULT_CROSSOVER
+    assert (blend.kind, dict(blend.params)) == _DEFAULT_CROSSOVER
     assert (poly.kind, dict(poly.params)) == _DEFAULT_MUTATION
 
 
-def test_rust_unset_defaults_match_explicit_sbx_polynomial() -> None:
+def test_rust_unset_defaults_match_explicit_blend_polynomial() -> None:
     """A run relying on the defaults and one passing the operators explicitly
     must produce identical histories on the same seed: unset behavior is
     exactly the shipped default set."""
@@ -37,7 +38,7 @@ def test_rust_unset_defaults_match_explicit_sbx_polynomial() -> None:
         _sphere,
         genome_length=4,
         seed=7,
-        crossover_method=CrossoverMethod.simulated_binary(20.0),
+        crossover_method=CrossoverMethod.blend(0.5),
         mutation_method=MutationMethod.polynomial(20.0),
     ).run()
     assert default_run.fitness_history == explicit_run.fitness_history

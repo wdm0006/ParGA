@@ -11,6 +11,7 @@
 
 use crate::fitness::FitnessFunction;
 use crate::genome::Genome;
+use crate::operators::mutation::resolve_spread_mutation;
 use crate::operators::{
     Crossover, CrossoverOperator, Mutation, MutationOperator, Selection, SelectionOperator,
 };
@@ -799,6 +800,8 @@ fn evolve_population<G>(
     CrossoverOperator<G>: Crossover<G>,
     MutationOperator<G>: Mutation<G>,
 {
+    let mutation = &resolve_spread_mutation(mutation, population, lower, upper);
+
     // Selection
     let parents = selection.select(
         population,

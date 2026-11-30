@@ -445,6 +445,25 @@ impl PyMutationMethod {
         }
     }
 
+    /// Spread-scaled Gaussian mutation.
+    ///
+    /// Each generation, the effective sigma is ``factor`` times the
+    /// population's mean per-gene standard deviation (floored relative to
+    /// the bounds range), so the step size shrinks as the population
+    /// converges.
+    #[staticmethod]
+    #[pyo3(signature = (factor=1.0))]
+    fn spread_gaussian(factor: f64) -> PyResult<Self> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(PyValueError::new_err(
+                "factor must be finite and strictly positive",
+            ));
+        }
+        Ok(Self {
+            inner: RealMutation::SpreadGaussian(factor),
+        })
+    }
+
     /// Operator kind: the name of the factory that built it.
     #[getter]
     fn kind(&self) -> &'static str {
@@ -468,6 +487,7 @@ impl PyMutationMethod {
             RealMutation::Gaussian(s) => ("gaussian", vec![("sigma", *s)]),
             RealMutation::Uniform => ("uniform", vec![]),
             RealMutation::Polynomial(e) => ("polynomial", vec![("eta", *e)]),
+            RealMutation::SpreadGaussian(f) => ("spread_gaussian", vec![("factor", *f)]),
             RealMutation::Boundary => ("boundary", vec![]),
             _ => ("custom", vec![]),
         }

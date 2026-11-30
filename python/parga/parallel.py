@@ -76,10 +76,45 @@ _CROSSOVER_KINDS = (
     "simulated_binary",
     "arithmetic",
 )
-_MUTATION_KINDS = ("gaussian", "uniform", "polynomial", "boundary")
+_MUTATION_KINDS = ("gaussian", "uniform", "polynomial", "spread_gaussian", "boundary")
 
-_DEFAULT_CROSSOVER = ("simulated_binary", {"eta": 20.0})
+# Default crossover for the parallel path: BLX-alpha, matching the Rust
+# engine default picked by the operator sweep
+# (benchmarks/results/sweep.csv, 2026-11-30). D1 provisionally pinned SBX
+# here; the sweep refuted it (constraint-boundary stalls under spread
+# mutation, weaker refinement on sphere/ackley).
+_DEFAULT_CROSSOVER = ("blend", {"alpha": 0.5})
 _DEFAULT_MUTATION = ("polynomial", {"eta": 20.0})
+
+# Relative floor on the effective spread-scaled sigma, as a fraction of the
+# bounds range (mirrors SPREAD_FLOOR in the Rust mutation path).
+_SPREAD_FLOOR = 1e-6
+
+
+def _effective_mutation_op(
+    mutation_op: tuple[str, dict],
+    population: list[np.ndarray],
+    lower: list[float] | np.ndarray,
+    upper: list[float] | np.ndarray,
+) -> tuple[str, dict]:
+    """Resolve spread-scaled mutation against the current population.
+
+    ``spread_gaussian`` becomes a plain ``gaussian`` whose sigma factor is
+    ``factor`` times the population's mean per-gene standard deviation,
+    floored relative to the mean bounds range, so the step size shrinks as
+    the population converges. Other operators pass through unchanged.
+    """
+    kind, params = mutation_op
+    if kind != "spread_gaussian" or len(population) < 2:
+        return mutation_op
+    lower_arr = np.asarray(lower, dtype=float)
+    upper_arr = np.asarray(upper, dtype=float)
+    mean_range = float(np.mean(upper_arr - lower_arr))
+    if mean_range <= 0.0:
+        return mutation_op
+    mean_std = float(np.std(np.asarray(population, dtype=float), axis=0).mean())
+    sigma_factor = max(params["factor"] * mean_std, _SPREAD_FLOOR * mean_range) / mean_range
+    return ("gaussian", {"sigma": sigma_factor})
 
 
 def _resolve_operator(
@@ -840,7 +875,7 @@ class ParallelGA:
         parent2: np.ndarray,
         rng: np.random.Generator,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Cross two parents with the configured operator (SBX by default)."""
+        """Cross two parents with the configured operator (BLX-alpha by default)."""
         if rng.random() > self.crossover_rate:
             return parent1.copy(), parent2.copy()
 
@@ -856,12 +891,12 @@ class ParallelGA:
         individual: np.ndarray,
         rng: np.random.Generator,
         mutation_rate: float | None = None,
+        mutation_op: tuple[str, dict] | None = None,
     ) -> np.ndarray:
         """Mutate at ``mutation_rate`` (defaults to the configured rate)."""
         rate = self.mutation_rate if mutation_rate is None else mutation_rate
-        return _mutate_genes(
-            *self._mutation_op, individual, rate, self.lower_bounds, self.upper_bounds, rng
-        )
+        op = self._mutation_op if mutation_op is None else mutation_op
+        return _mutate_genes(*op, individual, rate, self.lower_bounds, self.upper_bounds, rng)
 
     def run(
         self,
@@ -947,6 +982,9 @@ class ParallelGA:
 
                 # Generate offspring (fitness unknown = None)
                 needed = self.population_size - len(new_population)
+                effective_mutation_op = _effective_mutation_op(
+                    self._mutation_op, population, self.lower_bounds, self.upper_bounds
+                )
                 picks = (
                     iter(
                         _select_indices(
@@ -966,8 +1004,8 @@ class ParallelGA:
 
                     child1, child2 = self._crossover(parent1, parent2, rng)
 
-                    child1 = self._mutate(child1, rng, mutation_rate)
-                    child2 = self._mutate(child2, rng, mutation_rate)
+                    child1 = self._mutate(child1, rng, mutation_rate, effective_mutation_op)
+                    child2 = self._mutate(child2, rng, mutation_rate, effective_mutation_op)
 
                     new_population.append(child1)
                     new_fitness.append(None)
@@ -1329,6 +1367,9 @@ class ParallelIslandModel:
 
                     # Generate offspring
                     needed = self.island_population - len(new_island)
+                    effective_mutation_op = _effective_mutation_op(
+                        self._mutation_op, island, self.lower_bounds, self.upper_bounds
+                    )
                     picks = (
                         iter(
                             _select_indices(
@@ -1367,11 +1408,11 @@ class ParallelIslandModel:
                             child2 = parent2.copy()
 
                         child1 = _mutate_genes(
-                            *self._mutation_op, child1, mutation_rate,
+                            *effective_mutation_op, child1, mutation_rate,
                             self.lower_bounds, self.upper_bounds, rng,
                         )
                         child2 = _mutate_genes(
-                            *self._mutation_op, child2, mutation_rate,
+                            *effective_mutation_op, child2, mutation_rate,
                             self.lower_bounds, self.upper_bounds, rng,
                         )
 

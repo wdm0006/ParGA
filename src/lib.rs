@@ -57,6 +57,8 @@ pub mod python;
 use rand::rngs::StdRng;
 use rand::Rng;
 
+use operators::mutation::resolve_spread_mutation;
+
 pub use error::{Error, Result};
 pub use fitness::FitnessFunction;
 pub use genome::{BinaryGenome, Genome, PermutationGenome, RealGenome};
@@ -460,9 +462,15 @@ where
         // Crossover and mutation using cached bounds
         let lower = &self.cached_lower;
         let upper = &self.cached_upper;
-        let mutation = self
+        let resolved = self
             .mutation
             .for_generation(self.generation, self.config.generations);
+        let mutation = resolve_spread_mutation(
+            &resolved,
+            &self.population,
+            &self.cached_lower,
+            &self.cached_upper,
+        );
         for chunk in parents.chunks(2) {
             if chunk.len() == 2 {
                 let (mut child1, mut child2) = if self.rng.gen::<f64>() < self.config.crossover_rate

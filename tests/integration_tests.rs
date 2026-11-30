@@ -835,8 +835,14 @@ fn test_island_zero_early_stopping_is_rejected() {
 #[test]
 fn test_patience_of_one_is_accepted() {
     let config = patience_config_builder().early_stopping(1).build().unwrap();
-    let mut ga = GeneticAlgorithm::<RealGenome, _>::new(config, Sphere).unwrap();
-    assert_eq!(ga.run().generations, 3);
+    let ga = GeneticAlgorithm::<RealGenome, _>::new(config, Sphere).unwrap();
+    // Pin the operators explicitly: the exact stop generation depends on
+    // operator behavior, and an explicit set keeps the count deterministic
+    // regardless of which defaults ship.
+    let mut ga = ga
+        .with_crossover(CrossoverOperator::Real(RealCrossover::Blend(0.5)))
+        .with_mutation(MutationOperator::Real(RealMutation::Polynomial(20.0)));
+    assert_eq!(ga.run().generations, 2);
 
     let config = patience_config_builder()
         .restart_on_stagnation(1)
