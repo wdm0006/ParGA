@@ -64,6 +64,27 @@ PROBLEMS = {
 }
 
 
+def _parga_run(fn, dim, seed, **overrides):
+    """One ParGA run on the default single-population Rust path."""
+    import parga
+
+    t0 = time.perf_counter()
+    res = parga.GA(
+        lambda x: -fn(x),  # GA maximizes; the problems are stated as minimization
+        genome_length=dim,
+        population_size=POP,
+        generations=GENS,
+        bounds=BOUNDS,
+        crossover_rate=CXPB,
+        elitism=2,
+        tournament_size=3,
+        seed=seed,
+        parallel=False,
+        **overrides,
+    ).run()
+    return -res.best_fitness, time.perf_counter() - t0
+
+
 def _parga_config(crossover: str, mutation: str, rate: str, dim: int):
     import parga
 
@@ -79,25 +100,12 @@ def _parga_config(crossover: str, mutation: str, rate: str, dim: int):
     return {"crossover_method": cross, "mutation_method": mut, "mutation_rate": rate_value}
 
 
-def run_parga(fn, dim, seed, crossover, mutation, rate):
+def run_parga(fn, dim, seed, crossover, mutation, rate, repair=None):
     """One ParGA run with an explicit candidate operator configuration."""
-    import parga
-
-    t0 = time.perf_counter()
-    res = parga.GA(
-        lambda x: -fn(x),  # GA maximizes; the problems are stated as minimization
-        genome_length=dim,
-        population_size=POP,
-        generations=GENS,
-        bounds=BOUNDS,
-        crossover_rate=CXPB,
-        elitism=2,
-        tournament_size=3,
-        seed=seed,
-        parallel=False,
-        **_parga_config(crossover, mutation, rate, dim),
-    ).run()
-    return -res.best_fitness, time.perf_counter() - t0
+    overrides = _parga_config(crossover, mutation, rate, dim)
+    if repair is not None:
+        overrides["duplicate_repair"] = repair
+    return _parga_run(fn, dim, seed, **overrides)
 
 
 def run_pymoo(fn, dim, seed):
@@ -222,36 +230,11 @@ def run_scipy_de(fn, dim, seed):
 
 def run_parga_default(fn, dim, seed):
     """Shipped-default ParGA (no explicit operators) -- exercises the pins."""
-    import parga
-
-    t0 = time.perf_counter()
-    res = parga.GA(
-        lambda x: -fn(x),  # GA maximizes; the problems are stated as minimization
-        genome_length=dim,
-        population_size=POP,
-        generations=GENS,
-        bounds=BOUNDS,
-        crossover_rate=CXPB,
-        elitism=2,
-        tournament_size=3,
-        seed=seed,
-        parallel=False,
-    ).run()
-    return -res.best_fitness, time.perf_counter() - t0
+    return _parga_run(fn, dim, seed)
 
 
-def main():
-    """Run the sweep (and optionally the competitors), write CSV, print medians."""
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="benchmarks/results/sweep.csv")
-    parser.add_argument(
-        "--competitors", action="store_true", help="also run library-default competitors"
-    )
-    args = parser.parse_args()
-
-    out_path = Path(__file__).resolve().parent.parent / args.out
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
+def _run_operator_sweep(rows: list[dict], t_start: float, competitors: bool = False) -> None:
+    """Sweep ParGA operator configs (and optionally library competitors)."""
     configs = [
         (cross, mut, rate)
         for cross in ("sbx", "blx")
@@ -259,8 +242,6 @@ def main():
         for rate in ("0.01", "1/n")
     ]
 
-    rows: list[dict] = []
-    t_start = time.perf_counter()
     for name, fn in PROBLEMS.items():
         for dim in DIMS:
             for seed in SEEDS:
@@ -277,7 +258,7 @@ def main():
                             "seconds": f"{seconds:.4f}",
                         }
                     )
-                if args.competitors:
+                if competitors:
                     for library, runner in (
                         ("parga", run_parga_default),
                         ("pymoo", run_pymoo),
@@ -299,6 +280,60 @@ def main():
                         )
         print(f"[{name}] done at {time.perf_counter() - t_start:.0f}s", flush=True)
 
+
+def _run_repair_sweep(rows: list[dict], t_start: float) -> None:
+    """F1 A/B: shipped-default operators x duplicate-repair arms."""
+    repair_arms = (None, "exact", 1e-9, 1e-6)
+    for name, fn in PROBLEMS.items():
+        for dim in DIMS:
+            for seed in SEEDS:
+                for repair in repair_arms:
+                    best, seconds = run_parga(fn, dim, seed, "blx", "poly", "0.01", repair=repair)
+                    label = "off" if repair is None else str(repair)
+                    rows.append(
+                        {
+                            "library": "parga",
+                            "config": f"blx+poly+0.01+repair={label}",
+                            "function": name,
+                            "dim": dim,
+                            "seed": seed,
+                            "best": best,
+                            "seconds": f"{seconds:.4f}",
+                        }
+                    )
+        print(f"[{name}] done at {time.perf_counter() - t_start:.0f}s", flush=True)
+
+
+def main():
+    """Run the sweep (and optionally the competitors), write CSV, print medians."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="benchmarks/results/sweep.csv")
+    parser.add_argument(
+        "--competitors", action="store_true", help="also run library-default competitors"
+    )
+    parser.add_argument(
+        "--repair-sweep",
+        action="store_true",
+        help=(
+            "A/B the shipped default config (blx+poly+0.01) against the "
+            "duplicate-repair arms {off, exact, 1e-9, 1e-6} (spec F1); "
+            "--out defaults to benchmarks/results/repair_sweep.csv"
+        ),
+    )
+    args = parser.parse_args()
+    if args.repair_sweep and args.out == "benchmarks/results/sweep.csv":
+        args.out = "benchmarks/results/repair_sweep.csv"
+
+    out_path = Path(__file__).resolve().parent.parent / args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict] = []
+    t_start = time.perf_counter()
+    if args.repair_sweep:
+        _run_repair_sweep(rows, t_start)
+    else:
+        _run_operator_sweep(rows, t_start, competitors=args.competitors)
+
     with out_path.open("w", newline="") as handle:
         writer = csv.DictWriter(
             handle,
@@ -317,9 +352,7 @@ def main():
             for r in subset:
                 key = f"{r['library']}:{r['config']}"
                 med.setdefault(key, []).append(r["best"])
-            ordered = sorted(
-                (statistics.median(v), k) for k, v in med.items()
-            )
+            ordered = sorted((statistics.median(v), k) for k, v in med.items())
             for value, key in ordered:
                 print(f"{key:>40} {value:>12.6g}")
             print()
